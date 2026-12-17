@@ -7,3 +7,9 @@
 [车云通信平台架构设计 · 1.1 评审稿](docs/superpowers/specs/2026-12-17-aiot-architecture-design.md)
 
 文档涵盖纯 Java 技术栈、二进制全量采集与压缩护栏、上行分级首写 Kafka、Broker 本地校时快路径、下行 QoS 0/1 与跨进程控制面、PostgreSQL 去热写、高水位发布治理、七项首版能力和容量验证门槛。当前为设计阶段，容量算例不是实测指标。
+
+## 实施计划
+
+[Phase 1：最小技术 PoC 与 `aiot-broker` 单节点内核实施计划](docs/superpowers/plans/2026-12-17-aiot-poc-and-broker-foundation.md)
+
+涵盖 Java 25 + Spring Boot 4.0 + Netty 4.2 + Apache Pekko Typed 2.0 多模块骨架、UUIDv7、压缩炸弹护栏、上行三级分流、有序 PUBACK 屏障、非阻塞日志及 Linux/JVM 调优基线。
