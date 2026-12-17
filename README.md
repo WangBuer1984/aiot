@@ -4,9 +4,9 @@
 
 ## 架构设计
 
-[车云通信平台架构设计 · 1.1 评审稿](docs/superpowers/specs/2026-12-17-aiot-architecture-design.md)
+[车云通信平台架构设计 · 1.2 评审稿](docs/superpowers/specs/2026-12-17-aiot-architecture-design.md)
 
-文档涵盖纯 Java 技术栈、二进制全量采集与压缩护栏、上行分级首写 Kafka、Broker 本地校时快路径、下行 QoS 0/1 与跨进程控制面、PostgreSQL 去热写、高水位发布治理、七项首版能力和容量验证门槛。当前为设计阶段，容量算例不是实测指标。
+文档涵盖纯 Java 技术栈、三个部署单元（`aiot-broker`、`aiot-platform`、`aiot-bootstrap`）、二进制全量采集与压缩护栏、上行分级首写 Kafka、Broker 本地校时快路径、下行 QoS 0/1 与应用层重试、连接内会话与 Redis 会话目录、高水位发布防雪崩、七项首版能力和容量验证门槛。V1.2 收窄了首版实现范围，被延后的设计列在文档第 9 节。当前为设计阶段，容量算例不是实测指标。
 
 ## 实施计划
 
