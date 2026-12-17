@@ -48,10 +48,12 @@ aiot-broker/src/main/java/com/aiot/broker/transport/MqttTimeSyncHandler.java  # 
 aiot-broker/src/main/java/com/aiot/broker/transport/MqttConnectionHandler.java# Netty 入站校验、复制释放与 CLOSE_WAIT 防护
 aiot-broker/src/main/java/com/aiot/broker/transport/MqttBrokerServer.java     # Netty 4.2 Epoll/NIO 启动器
 aiot-broker/src/test/java/com/aiot/broker/ingress/IngressTopicClassifierTest.java
+aiot-broker/src/test/java/com/aiot/broker/ingress/KafkaIngressPublisherTest.java
 aiot-broker/src/test/java/com/aiot/broker/session/OrderedAckTrackerTest.java
 aiot-broker/src/test/java/com/aiot/broker/session/PacketIdAllocatorTest.java
 aiot-broker/src/test/java/com/aiot/broker/session/SessionActorTest.java
-aiot-broker/src/test/java/com/aiot/broker/transport/MqttBrokerPocIT.java
+aiot-broker/src/test/java/com/aiot/broker/session/SessionSupervisorTest.java
+aiot-broker/src/test/java/com/aiot/broker/transport/MqttBrokerPocTest.java
 docs/ops/linux-jvm-tuning-baseline.md                                    # Linux nofile/TCP/RPS 与 Java 25 ZGC 基线
 ```
 
@@ -216,6 +218,11 @@ docs/ops/linux-jvm-tuning-baseline.md                                    # Linux
             <groupId>io.netty</groupId>
             <artifactId>netty-handler</artifactId>
         </dependency>
+        <!-- netty-bom 把带 classifier 的原生包定为 runtime 作用域，Epoll 类需单独以 compile 引入 -->
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-transport-classes-epoll</artifactId>
+        </dependency>
         <dependency>
             <groupId>io.netty</groupId>
             <artifactId>netty-transport-native-epoll</artifactId>
@@ -245,8 +252,8 @@ docs/ops/linux-jvm-tuning-baseline.md                                    # Linux
 
 - [ ] **Step 4: 验证依赖树与 JDK 25 编译环境**
 
-Run: `mvn -q validate dependency:resolve`
-Expected: 退出码 `0`，无未解析的 BOM 或版本冲突。
+Run: `mvn -q package -DskipTests`
+Expected: 退出码 `0`，无未解析的 BOM 或版本冲突（此时模块为空，只验证依赖解析与 JDK 25 工具链；`aiot-broker` 依赖同一 reactor 内的 `aiot-common`，不能用 `validate dependency:resolve`）。
 
 - [ ] **Step 5: 提交**
 
@@ -604,19 +611,20 @@ import static org.junit.jupiter.api.Assertions.*;
 class IngressTopicClassifierTest {
 
     @Test
-    void routesReplyAndControlTopicsToHighPriorityChannel() {
+    void routesOnlyRepliesAndReceiptsToHighPriorityChannel() {
         IngressTopicClassifier classifier = new IngressTopicClassifier();
         assertEquals(IngressPriority.CONTROL, classifier.classify("aiot/v1/prod/tbox-01/up/reply"));
-        assertEquals(IngressPriority.CONTROL, classifier.classify("aiot/v1/prod/tbox-01/up/event"));
         assertEquals(IngressPriority.HISTORY, classifier.classify("aiot/v1/prod/tbox-01/up/history"));
         assertEquals(IngressPriority.TELEMETRY, classifier.classify("aiot/v1/prod/tbox-01/up/telemetry"));
+        // 普通设备事件属于 P1，不得挤占 P0 回执通道（架构设计 4.1 节）
+        assertEquals(IngressPriority.TELEMETRY, classifier.classify("aiot/v1/prod/tbox-01/up/event"));
     }
 }
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `mvn -pl aiot-broker test -Dtest=OrderedAckTrackerTest,PacketIdAllocatorTest,IngressTopicClassifierTest`
+Run: `mvn -pl aiot-broker -am test -Dtest=OrderedAckTrackerTest,PacketIdAllocatorTest,IngressTopicClassifierTest -Dsurefire.failIfNoSpecifiedTests=false`
 Expected: FAIL（类尚未定义）。
 
 - [ ] **Step 3: 编写实现类**
@@ -726,7 +734,6 @@ public final class IngressTopicClassifier {
             return IngressPriority.TELEMETRY;
         }
         if (mqttTopic.endsWith("/up/reply")
-            || mqttTopic.endsWith("/up/event")
             || mqttTopic.endsWith("/up/ota")
             || mqttTopic.endsWith("/up/config")) {
             return IngressPriority.CONTROL;
@@ -741,7 +748,7 @@ public final class IngressTopicClassifier {
 
 - [ ] **Step 4: 运行测试验证通过**
 
-Run: `mvn -pl aiot-broker test -Dtest=OrderedAckTrackerTest,PacketIdAllocatorTest,IngressTopicClassifierTest`
+Run: `mvn -pl aiot-broker -am test -Dtest=OrderedAckTrackerTest,PacketIdAllocatorTest,IngressTopicClassifierTest -Dsurefire.failIfNoSpecifiedTests=false`
 Expected: PASS。
 
 - [ ] **Step 5: 提交**
@@ -763,6 +770,8 @@ git commit -m "feat(broker): add ordered PUBACK barrier, packet ID allocator, an
 - Create: `aiot-broker/src/main/java/com/aiot/broker/session/SessionActor.java`
 - Create: `aiot-broker/src/main/java/com/aiot/broker/session/SessionSupervisor.java`
 - Test: `aiot-broker/src/test/java/com/aiot/broker/session/SessionActorTest.java`
+- Test: `aiot-broker/src/test/java/com/aiot/broker/session/SessionSupervisorTest.java`
+- Test: `aiot-broker/src/test/java/com/aiot/broker/ingress/KafkaIngressPublisherTest.java`
 
 **Interfaces:**
 - Consumes: `IdGenerator`、`RawIngressEvent`、`SessionKey`、`OrderedAckTracker`、`IngressTopicClassifier`
@@ -816,7 +825,7 @@ pekko {
 }
 ```
 
-- [ ] **Step 2: 编写 `SessionActorTest`（覆盖乱序 Kafka 回调与旧 epoch 回调丢弃）**
+- [ ] **Step 2: 编写 `SessionActorTest`（Kafka 回调乱序时仍按序回 PUBACK）、`SessionSupervisorTest`（晚到的旧连接被关闭）与 `KafkaIngressPublisherTest`（真实配置可构造、同会话按提交顺序发送）**
 
 ```java
 // aiot-broker/src/test/java/com/aiot/broker/session/SessionActorTest.java
@@ -907,10 +916,137 @@ class SessionActorTest {
 }
 ```
 
+```java
+// aiot-broker/src/test/java/com/aiot/broker/session/SessionSupervisorTest.java
+package com.aiot.broker.session;
+
+import com.aiot.broker.ingress.IngressPublisher;
+import com.aiot.common.model.SessionKey;
+import org.apache.pekko.actor.testkit.typed.javadsl.ActorTestKit;
+import org.apache.pekko.actor.typed.ActorRef;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Test;
+
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class SessionSupervisorTest {
+
+    private static final ActorTestKit testKit = ActorTestKit.create();
+
+    @AfterAll
+    static void tearDown() {
+        testKit.shutdownTestKit();
+    }
+
+    @Test
+    void closesConnectionWhoseOpenSessionArrivesAfterNewerEpoch() throws Exception {
+        IngressPublisher publisher = event -> new CompletableFuture<>();
+        ActorRef<SessionSupervisor.Command> supervisor = testKit.spawn(SessionSupervisor.create(publisher, 16));
+        SessionKey key = new SessionKey("prod", "tbox-01");
+        ClosingSink newer = new ClosingSink();
+        ClosingSink stale = new ClosingSink();
+
+        supervisor.tell(new SessionSupervisor.OpenSession(key, "tenant-a", "tbox-01", 2L, newer));
+        supervisor.tell(new SessionSupervisor.OpenSession(key, "tenant-a", "tbox-01", 1L, stale));
+
+        assertTrue(stale.closed.await(3, TimeUnit.SECONDS));
+        assertEquals(1L, newer.closed.getCount());
+    }
+
+    private static final class ClosingSink implements SessionActor.OutboundFrameSink {
+        final CountDownLatch closed = new CountDownLatch(1);
+
+        @Override
+        public void sendPubAck(long epoch, int packetId) {}
+
+        @Override
+        public void closeConnection(long epoch, String reason) {
+            closed.countDown();
+        }
+    }
+}
+```
+
+```java
+// aiot-broker/src/test/java/com/aiot/broker/ingress/KafkaIngressPublisherTest.java
+package com.aiot.broker.ingress;
+
+import com.aiot.common.id.IdGenerator;
+import com.aiot.common.model.IngressPriority;
+import com.aiot.common.model.RawIngressEvent;
+import org.apache.kafka.clients.producer.MockProducer;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.LongStream;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class KafkaIngressPublisherTest {
+
+    @Test
+    void buildsRealProducerFromItsOwnConfig() {
+        // 构造阶段只校验配置，不需要可达的 Kafka
+        assertDoesNotThrow(() -> new KafkaIngressPublisher("127.0.0.1:9092", 16).close());
+    }
+
+    @Test
+    void sendsEventsOfOneSessionInSubmissionOrder() throws Exception {
+        MockProducer<String, byte[]> producer =
+            new MockProducer<>(true, null, new StringSerializer(), new ByteArraySerializer());
+        int total = 2_000;
+        try (KafkaIngressPublisher publisher = new KafkaIngressPublisher(producer, total)) {
+            List<CompletableFuture<IngressPublisher.PublishReceipt>> receipts = new ArrayList<>();
+            for (long rxSeq = 1; rxSeq <= total; rxSeq++) {
+                receipts.add(publisher.publish(event(rxSeq)));
+            }
+            CompletableFuture.allOf(receipts.toArray(CompletableFuture[]::new)).get(5, TimeUnit.SECONDS);
+        }
+
+        List<Long> sentRxSeqs = producer.history().stream()
+            .map(record -> new String(record.headers().lastHeader("rxSeq").value(), StandardCharsets.UTF_8))
+            .map(Long::valueOf)
+            .toList();
+        assertEquals(LongStream.rangeClosed(1, total).boxed().toList(), sentRxSeqs);
+    }
+
+    private static RawIngressEvent event(long rxSeq) {
+        return new RawIngressEvent(
+            IdGenerator.nextUuidV7(),
+            "prod",
+            "tenant-a",
+            "tbox-01",
+            IdGenerator.nextUuidV7(),
+            17L,
+            rxSeq,
+            IngressPriority.TELEMETRY,
+            "aiot/v1/prod/tbox-01/up/telemetry",
+            1,
+            false,
+            false,
+            (int) rxSeq,
+            Instant.now(),
+            new byte[]{1}
+        );
+    }
+}
+```
+
 - [ ] **Step 3: 运行测试确认失败**
 
-Run: `mvn -pl aiot-broker test -Dtest=SessionActorTest`
-Expected: FAIL（`IngressPublisher`、`SessionActor` 尚未定义）。
+Run: `mvn -pl aiot-broker -am test -Dtest=SessionActorTest,SessionSupervisorTest,KafkaIngressPublisherTest -Dsurefire.failIfNoSpecifiedTests=false`
+Expected: FAIL（`IngressPublisher`、`KafkaIngressPublisher`、`SessionActor`、`SessionSupervisor` 尚未定义）。
 
 - [ ] **Step 4: 实现 `IngressPublisher`、`KafkaIngressPublisher` 与 `SessionActor`**
 
@@ -939,6 +1075,7 @@ package com.aiot.broker.ingress;
 import com.aiot.common.id.IdGenerator;
 import com.aiot.common.model.RawIngressEvent;
 import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.header.internals.RecordHeader;
@@ -955,11 +1092,23 @@ import java.util.concurrent.Semaphore;
 
 public final class KafkaIngressPublisher implements IngressPublisher {
 
-    private final KafkaProducer<String, byte[]> producer;
+    private final Producer<String, byte[]> producer;
     private final Semaphore inFlightBudget;
-    private final ExecutorService submitExecutor = Executors.newVirtualThreadPerTaskExecutor();
+    // 只用一个提交线程：每条消息各开一个线程会让同一设备的连续事件并发进入 send，破坏分区内顺序
+    private final ExecutorService submitExecutor = Executors.newSingleThreadExecutor(
+        Thread.ofPlatform().name("kafka-ingress-submit").daemon(true).factory()
+    );
 
     public KafkaIngressPublisher(String bootstrapServers, int maxInFlight) {
+        this(new KafkaProducer<>(producerProperties(bootstrapServers)), maxInFlight);
+    }
+
+    KafkaIngressPublisher(Producer<String, byte[]> producer, int maxInFlight) {
+        this.producer = producer;
+        this.inFlightBudget = new Semaphore(maxInFlight);
+    }
+
+    private static Properties producerProperties(String bootstrapServers) {
         Properties props = new Properties();
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
@@ -968,11 +1117,12 @@ public final class KafkaIngressPublisher implements IngressPublisher {
         props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, "true");
         props.put(ProducerConfig.RETRIES_CONFIG, Integer.MAX_VALUE);
         props.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, 5);
+        // Kafka 要求 delivery.timeout.ms >= linger.ms + request.timeout.ms，否则构造生产者时抛 ConfigException
+        props.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 5_000);
         props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 15_000);
         props.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 3_000);
         props.put(ProducerConfig.LINGER_MS_CONFIG, 5);
-        this.producer = new KafkaProducer<>(props);
-        this.inFlightBudget = new Semaphore(maxInFlight);
+        return props;
     }
 
     @Override
@@ -982,7 +1132,7 @@ public final class KafkaIngressPublisher implements IngressPublisher {
             promise.completeExceptionally(new IllegalStateException("Kafka ingress in-flight budget exhausted"));
             return promise;
         }
-        // KafkaProducer.send 可能因元数据拉取或 buffer.memory 阻塞，放到虚拟线程避免阻塞 Actor Dispatcher
+        // producer.send 可能因元数据拉取或 buffer.memory 阻塞，放到独立提交线程避免阻塞 Actor Dispatcher
         submitExecutor.execute(() -> {
             try {
                 ProducerRecord<String, byte[]> record = new ProducerRecord<>(
@@ -1269,6 +1419,8 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
         ActiveSession existing = sessions.get(key);
         if (existing != null) {
             if (msg.epoch() <= existing.epoch()) {
+                // 并发 CONNECT 时旧连接的 OpenSession 可能晚到：它已收到 CONNACK 却不会有 SessionActor，必须关闭
+                msg.sink().closeConnection(msg.epoch(), "Superseded by newer connection");
                 return this;
             }
             existing.ref().tell(new SessionActor.DisconnectRequested(existing.epoch(), "Superseded by newer connection"));
@@ -1319,13 +1471,13 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
 
 - [ ] **Step 5: 运行测试验证通过**
 
-Run: `mvn -pl aiot-broker test -Dtest=SessionActorTest`
+Run: `mvn -pl aiot-broker -am test -Dtest=SessionActorTest,SessionSupervisorTest,KafkaIngressPublisherTest -Dsurefire.failIfNoSpecifiedTests=false`
 Expected: PASS。
 
 - [ ] **Step 6: 提交**
 
 ```bash
-git add aiot-broker/src/main/resources aiot-broker/src/main/java/com/aiot/broker/ingress aiot-broker/src/main/java/com/aiot/broker/session aiot-broker/src/test/java/com/aiot/broker/session/SessionActorTest.java
+git add aiot-broker/src/main/resources aiot-broker/src/main/java/com/aiot/broker/ingress aiot-broker/src/main/java/com/aiot/broker/session aiot-broker/src/test/java/com/aiot/broker/session aiot-broker/src/test/java/com/aiot/broker/ingress
 git commit -m "feat(broker): implement Pekko Typed SessionActor with Kafka first-write and non-blocking logging"
 ```
 
@@ -1338,7 +1490,7 @@ git commit -m "feat(broker): implement Pekko Typed SessionActor with Kafka first
 - Create: `aiot-broker/src/main/java/com/aiot/broker/transport/MqttTimeSyncHandler.java`
 - Create: `aiot-broker/src/main/java/com/aiot/broker/transport/MqttConnectionHandler.java`
 - Create: `aiot-broker/src/main/java/com/aiot/broker/transport/MqttBrokerServer.java`
-- Test: `aiot-broker/src/test/java/com/aiot/broker/transport/MqttBrokerPocIT.java`
+- Test: `aiot-broker/src/test/java/com/aiot/broker/transport/MqttBrokerPocTest.java`
 
 **Interfaces:**
 - Consumes: `SessionActor`、`SessionSupervisor`、`IngressPublisher`、`SessionKey`
@@ -1346,10 +1498,10 @@ git commit -m "feat(broker): implement Pekko Typed SessionActor with Kafka first
   - `MqttBrokerServer.start() -> int boundPort`、`MqttBrokerServer.close()`
   - 端到端验证：MQTT 3.1.1 CONNECT（含 KeepAlive 边界校验）→ QoS 1 PUBLISH 经 `SessionSupervisor` 非阻塞路由至 `SessionActor` 首写后回 `PUBACK` → MQTT QoS 0 校时请求由 Broker 本地直回 `t2/t3`（旁路 Kafka）→ 异常关闭无泄漏（`PARANOID` 级别零 `LEAK`）
 
-- [ ] **Step 1: 编写端到端 PoC 测试 `MqttBrokerPocIT`**
+- [ ] **Step 1: 编写端到端 PoC 测试 `MqttBrokerPocTest`**
 
 ```java
-// aiot-broker/src/test/java/com/aiot/broker/transport/MqttBrokerPocIT.java
+// aiot-broker/src/test/java/com/aiot/broker/transport/MqttBrokerPocTest.java
 package com.aiot.broker.transport;
 
 import com.aiot.broker.config.BrokerNettyConfig;
@@ -1381,7 +1533,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-class MqttBrokerPocIT {
+class MqttBrokerPocTest {
 
     @Test
     void handlesConnectQos1PublishAndLocalTimeSyncBypassWithoutByteBufLeak() throws Exception {
@@ -1494,7 +1646,7 @@ class MqttBrokerPocIT {
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `mvn -pl aiot-broker test -Dtest=MqttBrokerPocIT`
+Run: `mvn -pl aiot-broker -am test -Dtest=MqttBrokerPocTest -Dsurefire.failIfNoSpecifiedTests=false`
 Expected: FAIL（`BrokerNettyConfig`、`MqttBrokerServer` 等尚未定义）。
 
 - [ ] **Step 3: 实现 `BrokerNettyConfig`、`MqttTimeSyncHandler`、`MqttConnectionHandler`、`MqttBrokerServer`**
