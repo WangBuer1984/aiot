@@ -10,6 +10,15 @@
 
 ## 实施计划
 
-[Phase 1：最小技术 PoC 与 `aiot-broker` 单节点内核实施计划](docs/superpowers/plans/2026-12-17-aiot-poc-and-broker-foundation.md)
+[实施路线图](docs/superpowers/plans/2026-12-17-aiot-implementation-roadmap.md)把首版拆成六份计划，每份独立交付可运行、可测试的软件，逐份生成。
 
-涵盖 Java 25 + Spring Boot 4.0 + Netty 4.2 + Apache Pekko Typed 2.0 多模块骨架、UUIDv7、压缩炸弹护栏、上行三级分流、有序 PUBACK 屏障、非阻塞日志及 Linux/JVM 调优基线。
+| 计划 | 状态 |
+| --- | --- |
+| [1. `aiot-broker` 接入与上行](docs/superpowers/plans/2026-12-17-aiot-broker-access-and-uplink.md) | 已生成 |
+| 2. `aiot-broker` 下行与集群治理 | 待生成 |
+| 3. `aiot-bootstrap` 接入调度 | 待生成 |
+| 4. `aiot-platform` 基座与上行 | 待生成 |
+| 5. 下行、RRPC 与应用接口 | 待生成 |
+| 6. 设备运维能力 | 待生成 |
+
+计划 1 涵盖 MQTT 3.1.1 over TLS 接入、`CONNECT` 本地验签与吊销名单、Redis 会话目录与节点心跳、上行分级首写 Kafka、有序 `PUBACK`、本地校时和会话事件。计划里的代码已在 Java 25 + 真实 Valkey 与 Kafka 容器上跑通。
