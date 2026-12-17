@@ -4,6 +4,6 @@
 
 ## 架构设计
 
-[车云通信平台架构设计 · 1.0 评审稿](docs/superpowers/specs/2026-12-17-aiot-architecture-design.md)
+[车云通信平台架构设计 · 1.1 评审稿](docs/superpowers/specs/2026-12-17-aiot-architecture-design.md)
 
-文档涵盖二进制全量采集、Kafka 首写、下行 QoS 0/1 与重试、Pekko 并发模型、七项首版能力和容量验证。当前为设计阶段，容量算例不是实测指标。
+文档涵盖纯 Java 技术栈、二进制全量采集与压缩护栏、上行分级首写 Kafka、Broker 本地校时快路径、下行 QoS 0/1 与跨进程控制面、PostgreSQL 去热写、高水位发布治理、七项首版能力和容量验证门槛。当前为设计阶段，容量算例不是实测指标。

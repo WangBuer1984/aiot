@@ -1,23 +1,24 @@
 # AIoT 车云通信平台架构设计
 
-版本：1.0 评审稿 · 2026-12-17 · 适用范围：首版平台与终端接入
+版本：1.1 评审稿 · 2026-12-17 · 适用范围：首版平台与终端接入
 
 AIoT 负责让授权终端与云端应用可靠地交换信令，并提供通用设备运维能力。**终端通过自研 MQTT Broker 接入；应用通过 HTTPS OpenAPI 下发、通过服务端订阅接收。** 两侧不共享凭据、私有协议或数据库。
 
-本文是设计基线，不代表功能已实现、协议已通过一致性测试或性能已经达标。前期讨论与本文有冲突时，以评审通过后的本文为准。
+本文是经架构 Review 修订后的设计基线（V1.1），不代表功能已实现、协议已通过一致性测试或性能已经达标。前期讨论与本文有冲突时，以评审通过后的本文为准。
 
 ## 1. 决策与边界
 
 | 状态 | 内容 |
 | --- | --- |
-| 已确定 | 车云专用 `aiot-broker`，Java 25、Netty、Apache Pekko Typed；上行原帧首先持久化到 Kafka；MQTT Payload 采用原生二进制；下行支持 QoS 0、QoS 1 和受控重试。 |
+| 已确定 | 纯 Java 技术栈（不设跨语言异构抽象），车云专用 `aiot-broker`，Java 25 LTS、Netty、Apache Pekko Typed；上行原帧分级首写 Kafka；MQTT Payload 采用原生二进制；下行支持 QoS 0、QoS 1 与分层重试。 |
 | 已确定 | 首版七项 P0：设备影子、同步请求响应（RRPC）、远程配置、批量设备任务、OTA 通信、文件传输、NTP 时间同步。 |
-| 建议实现 | Spring Boot 管理服务生命周期；PostgreSQL 存控制状态；内部使用 Protobuf 契约；对象存储承载大文件。部署拆分和 Kafka 参数须经压测。 |
-| 待验证 | 各型号的 MQTT 版本、会话选项、厂商帧结构、每批实际字节数及消息条数，终端回执、去重和过期能力，目标在线规模及延迟指标。 |
+| 已确定 | 移出平台范围：不包含可视化规则编排、设备模拟器、远程运维隧道；运营商专网/APN/GRE/智能 DNS 就近接入由网络架构负责，平台负责建连后的接入治理与路由。 |
+| 建议实现 | Spring Boot 管理服务生命周期；内部使用 Protobuf（用于紧凑二进制序列化与前向模式演进）；PostgreSQL 仅承接持久化控制面元数据与任务记录，配合节点级租约与热态缓存去热写；对象存储承载大文件。 |
+| 待验证 | 各型号真实 MQTT 版本、会话选项、厂商二进制帧结构、每批真实字节数与压缩率、终端回执/去重/过期能力，以及 Java 25 + Spring Boot + Netty + Pekko 依赖兼容和实测吞吐。 |
 
-生产 MQTT 入口只接受已登记的 T-Box、充电桩和换电站。没有第三方通用 MQTT 入口，不向应用暴露任意 Topic 发布权限或内部 Kafka 原始主题。
+生产 MQTT 入口只接受已登记的 T-Box、充电桩和换电站。没有第三方通用 MQTT 入口，不向应用暴露任意 Topic 发布权限或内部 Kafka 原始主题。**首版协议收敛原则**：先按真实在网主力型号对齐单一协议版本（例如优先 100% 满足 MQTT 3.1.1 QoS 0/1 并按规范拒绝未实现特性），通过独立 MQTT 一致性测试后再扩展双版本/MQTT 5.0，避免首版同时自研完整双版本协议与 7 项 P0 导致范围失控。
 
-车辆档案、车电绑定、换电交易、计量结算、业务告警、OTA 发布审批、长期时序分析和 AI 由外部系统负责。VIN、PACK SN 可以是信号字段，不是连接身份。平台只做配置化过滤、字段映射和路由，不做可视化编排。停掉任一业务消费者，不应在约定配额和保留窗口内阻塞设备通信。
+车辆档案、车电绑定、换电交易、计量结算、业务告警、OTA 发布审批、长期时序分析和 AI 由外部系统负责。VIN、PACK SN 可以是信号字段，不是连接身份。平台只做配置化过滤、字段投影和路由。停掉任一业务消费者，不应在约定配额和保留窗口内阻塞设备通信。
 
 ## 2. 总体架构
 
@@ -25,64 +26,84 @@ AIoT 负责让授权终端与云端应用可靠地交换信令，并提供通用
 flowchart LR
     D["T-Box / 充电桩 / 换电站"]
     B["aiot-broker<br/>Netty + SessionActor"]
-    K[("Kafka<br/>原始接入日志")]
-    P["aiot-protocol<br/>厂商编解码"]
+    KC[("Kafka 控制/回执<br/>高优通道")]
+    KT[("Kafka 实时遥测 /<br/>历史补传分级日志")]
+    P["aiot-protocol<br/>厂商编解码与压缩护栏"]
     C["aiot-core<br/>DeviceActor / 请求与任务"]
-    R["aiot-router<br/>授权分发"]
-    A["aiot-openapi<br/>应用接入"]
+    G["aiot-cluster<br/>水位准入与发布排空"]
+    R["aiot-router<br/>对外订阅与配置化流转"]
+    A["aiot-openapi<br/>应用接入与唤醒"]
+    T["aiot-trace<br/>因果轨迹与掉线诊断"]
     X["外部业务系统"]
-    S[("PostgreSQL<br/>控制状态")]
+    S[("PostgreSQL<br/>持久化控制面")]
+    M[("Redis/Valkey<br/>热态目录与缓存")]
     F[("文件服务 / 对象存储")]
+
     D -->|MQTT 二进制上行| B
-    B -->|原帧首写| K
-    K -->|独立消费| P
+    B -.->|QoS 0 校时本地直回| D
+    B -->|回执与关键事件| KC
+    B -->|遥测与补传分级首写| KT
+    KC -->|高优消费| P
+    KT -->|独立消费| P
     P -->|标准信号| R
     P -->|响应与状态事件| C
     C -->|影子、任务与回执事件| R
-    R -->|服务端订阅| X
+    R -->|隔离消费通道/受控推送| X
     X -->|HTTPS 请求| A
-    A -->|授权请求| C
-    C -->|调用协议编码器后提交投递意图| B
+    A <-->|gRPC 受理与跨节点唤醒| C
+    C <-->|gRPC 下行投递与强制断连| B
     B -->|MQTT 下行| D
-    B -->|会话与在途| S
+    B <-->|节点租约与会话目录| M
+    B -->|持久会话与订阅| S
     C -->|请求、配置与任务| S
-    D <-->|限时授权的 HTTPS 传输| F
+    G -.->|多维水位与动态权重| B
+    B -.->|阶段摘要| T
+    C -.->|阶段摘要| T
+    D <-->|限流签发的 HTTPS 传输| F
 ```
 
-图中为逻辑边界，不要求每个框独立部署。`aiot-protocol` 的编码器可由下行服务在进程内调用；上行解码可以独立扩容。图中数据库表示同类存储，各模块只写自己负责的记录。**上行原帧不经过 PostgreSQL 收件箱，业务系统不参与 PUBACK 判定。**
+图中为逻辑模块边界，不要求首版全部拆成独立微服务。`aiot-protocol` 的编码器可由下行服务进程内调用，上行解码可按消费组独立扩容。**上行原帧不经过 PostgreSQL 收件箱，业务系统不参与 PUBACK 判定；MQTT 四时间戳校时走 Broker 本地快路径，旁路 Kafka。**
 
-| 模块 | 唯一职责及边界 |
+| 逻辑模块 | 唯一职责及边界 |
 | --- | --- |
-| `aiot-broker` | 终止 TCP/TLS 与 MQTT，认证、会话、订阅、遗嘱、保留消息、连接寻址、协议在途和重传。自研协议行为，复用 Netty 编解码器；不解析车载信号。 |
-| `aiot-protocol` | 选择厂商版本，验帧、解码、编码和提取响应关联号。只转换协议，不判定行业业务结果。 |
-| `aiot-core` | 维护逻辑在线状态、影子、应用请求和期限；配置、批量任务、OTA 通信按独立状态机运行，不复制 Broker 的会话队列。 |
-| `aiot-router` | 按应用授权分发原文引用、信号或事件；管理消费进度、失败隔离与有限重放。不触发行业业务操作。 |
-| `aiot-openapi` | 应用身份、授权、限流、幂等受理、查询与审计。应用指定终端和操作，不指定任意下行 Topic。 |
-| 管理与运维 | 维护产品版本、设备档案、权限、通信日志和诊断。文件传输与授时独立限额。 |
+| `aiot-broker` | 终止 TCP/TLS 与 MQTT，认证、会话、订阅、遗嘱、保留消息、上行优先级分流、协议在途与重传、本地 MQTT 校时快路径。复用 Netty 编解码器；不解析车载业务信号。 |
+| `aiot-protocol` | 按产品修订选择插件，验帧、解码、编码、提取响应关联号；执行压缩/大包护栏。只做协议转换，不判定行业业务结果。 |
+| `aiot-core` | 维护逻辑在线状态、设备影子、应用请求、下行重试调度、远程配置、批量任务与 OTA 通信状态机；不持有 Netty Channel，不复制 Broker 协议队列。 |
+| `aiot-cluster` | 节点注册、多维水位评估、发布前容量准入检查、先扩后缩（Surge）协调、分批连接排空与过载保护，防止高水位发布引发级联雪崩。 |
+| `aiot-router` | 按应用授权将信号/事件投递至对外隔离 Kafka 主题或受控推送通道；提供配置化过滤、字段投影与格式转换，不触发行业业务动作。 |
+| `aiot-openapi` | 应用身份、授权、限流、幂等受理、跨节点 RRPC 等待唤醒、查询与操作审计。应用指定终端和操作，不指定任意下行 Topic。 |
+| `aiot-trace` | 采集精简的因果阶段摘要（支持按 `traceId/messageId` 全链路可查）与按型号/版本/节点/原因码聚合的批量掉线诊断，不以百万 `endpointId` 作为监控指标标签。 |
+| 管理与运维 | 产品版本、设备档案、凭据/证书生命周期、设备检索分组、通信日志。文件传输独立控速，授时服务独立部署。 |
 
 ### 2.1 产品与设备
 
-产品是同系列终端的通信模板，包含接入域、认证与 Topic 模板、协议插件版本、信号模型、允许的操作、QoS 和回执能力。按厂商、型号、固件登记「支持 / 不支持 / 未验证」，不能把离线误报为能力缺失。发布不可变的 `productRevision`，保留样例、变更记录、适用范围和回退点。设备使用独立的 `endpointId`、凭据、会话和影子。
+产品是同系列终端的通信模板，包含接入域、认证与 Topic 模板、协议插件版本、信号模型、允许的操作、QoS 与回执能力。按厂商、型号、固件登记「支持 / 不支持 / 未验证」，不能把临时离线误报为能力缺失。发布不可变的 `productRevision`，保留样例、变更记录、适用范围与回退点。设备使用独立的 `endpointId`、凭据、会话和影子。
 
-信号模型借鉴属性、事件、服务三类定义。例如 `pack.soc` 描述数值、单位和质量；`diagnostic.report` 描述事件字段；`readFirmwareVersion` 描述请求和响应。它们是示例，不是厂商协议原文。支持原文透传、标准化输出、按权限同时输出。协议版本、信号语义版本、影子版本、配置修订和固件版本相互独立。
+信号模型借鉴属性、事件、服务三类定义（例如 `pack.soc`、`diagnostic.report`、`readFirmwareVersion` 仅作示例，非厂商协议原文）。支持原文透传、标准化输出与按权限双输出。协议版本、信号语义版本、影子版本、配置修订与固件版本相互独立。
 
-控制台按六类入口组织：接入管理、通信开发、消息服务、设备运维、应用开放、监控调试。产品模板和设备分组用于批量管理；每次派发仍须检查当前权限与能力。
+控制台按六类入口组织：接入管理、通信开发、消息服务、设备运维、应用开放、监控调试。支持按产品、固件版本、在线状态、标签与所属节点/单元组合检索与动态分组；批量派发前仍须逐台复核最新权限与型号能力。
 
-## 3. 二进制协议与采样批次
+## 3. 二进制协议、采样批次与大包护栏
 
 ### 3.1 线路与存储格式
 
-- MQTT Payload 是原始字节，不是 HEX 文本。仅在脱敏调试界面展示 HEX。Kafka 接入信封保留原始字节，不先转 JSON、Base64 或逐信号消息。
-- 存量主题按产品映射。可协商的新设备可采用 `aiot/v1/{scope}/{endpointId}/up/{type}` 和 `aiot/v1/{scope}/{endpointId}/down/{type}`。终端只能发送获准上行、订阅本机获准下行。授权需覆盖过滤器实际匹配范围，不能只检查字符串前缀。
-- 接入事件由 Broker 写入可信来源，不能相信载荷自报的身份。共享厂商主题也必须能明确归属。拒绝未验证的跨设备路由。
-- 协议插件提供 `decode`、`encode` 和 `extractCorrelation`。按实际规范处理长度、校验、字节序、位域、倍率、偏移、无效码、数组和压缩。编码后再校验大小。未知版本及坏帧进入隔离区，记录原帧引用、原因和解码器版本。
-- 以独立的厂商脱敏原帧和预期值做双向回归。新旧版本可并存，先验证再切换。历史重放按原版本解码，或显式标记使用的新版本；不得改变生产影子、任务或触发下行。
+- MQTT Payload 是原生二进制字节，不是 HEX 文本，仅在脱敏调试界面展示 HEX。Kafka 接入信封保留原始字节，不转 JSON、Base64 或拆为逐信号消息。
+- 存量主题按产品映射。可协商的新设备可采用 `aiot/v1/{scope}/{endpointId}/up/{type}` 与 `aiot/v1/{scope}/{endpointId}/down/{type}`，通过 `type`（如 `reply`、`event`、`telemetry`、`history`、`time`）明确区分优先级与授权范围。授权须覆盖过滤器完整匹配空间，不能只做前缀校验。
+- 接入事件由 Broker 绑定可信认证身份，禁止相信载荷自报身份；共享厂商主题须有可验证的来源隔离。
+- 协议插件提供 `decode`、`encode` 和 `extractCorrelation`，按规范处理长度、校验、字节序、位域、倍率、偏移、无效码、数组与压缩。未知版本及坏帧进入隔离区，记录原帧引用、原因和解码器版本。
+- 以独立的厂商脱敏原帧和预期值做双向回归。历史重放显式标记 `replay`，禁止触发生产下行、改写生产影子或推进真实任务。
 
-### 3.2 T-Box 全量采集
+### 3.2 T-Box 全量采集与压缩/大包护栏
 
-每车约 600 个信号，分 100 ms、1 s、10 s 三档采集，每 10 s 上传该窗口内的**全部采样值**，不是每个信号的最后值。默认按一个批次对应一条 MQTT PUBLISH 设计。TCP 分段由网络栈和 MQTT 解帧处理，不增加 MQTT 消息数。只有厂商明确将一批拆成多条 PUBLISH 时，才按协议在解码层有界重组，处理重复、乱序、缺片和超时；Broker 按每条 PUBLISH 独立确认。
+每车约 600 个信号，分 100 ms、1 s、10 s 三档采集，每 10 s 上传窗口内的**全部采样值**。默认按一个批次对应一条 MQTT PUBLISH 设计（TCP 分段由网络栈与 Netty 解帧处理）。只有厂商协议明确应用层分包时，才在解码层有界重组；Broker 按单条 PUBLISH 独立确认。
 
-建议内部批次结构：
+针对「10 秒全量采样（万级采样点）」与「1 KiB 单包假设」之间可能出现的**大包（20 KB–100 KB）**或**强压缩高 CPU**两种真实形态，协议层必须内置硬性护栏：
+
+- **帧长上限**：按产品档案配置 MQTT 单帧最大字节数与 Kafka 单记录上限（预留信封开销），超限直接拒收并审计。
+- **解压膨胀上限（防 zip bomb）**：支持压缩的协议必须采用流式有界解压，硬性限制最大解压后字节数与最大膨胀比，超限立即终止并隔离，不得把未受限字节一次性读入堆内存。
+- **解码算力隔离**：使用有界 CPU 线程池并限制单帧解码耗时；超时帧进入隔离区，防止畸形报文拖垮同节点其他设备。
+
+建议内部批次结构（Protobuf 紧凑数组，避免逐点创建 Java 对象）：
 
 | 层次 | 建议字段 | 约束 |
 | --- | --- | --- |
@@ -90,32 +111,49 @@ flowchart LR
 | 追踪 | `eventId, sessionId, epoch, rxSeq, receivedAt, rawPayload` | 接入端生成事件号；Kafka 分区与 offset 在写入后获得，不预填。 |
 | 采样窗口 | `batchId, startTime, durationMs, timeQuality` | 厂商批次号与平台事件号分开，缺失的设备时间明确标记，不以接收时间冒充。 |
 | 周期组 | `intervalMs, sampleCount, signals[]` | 每组保留完整采样序列；缺样用有效位图或显式索引表达，不补零、不压缩时间轴。 |
-| 信号列 | `signalId, values, validity, offsetsMs` | 等间隔按起点和索引还原，非等间隔保留实际偏移；采用紧凑数组，避免每个点一个对象。 |
+| 信号列 | `signalId, values, validity, offsetsMs` | 等间隔按起点和索引还原，非等间隔保留实际偏移；采用紧凑基本类型数组。 |
 
-时间在内部用 UTC 时间戳，控制台默认显示北京时间（UTC+8）。单个采样值不单独创建 Actor 或 Kafka 记录。平台保留通信所需的数据，长期时序存储由下游订阅者负责。
+内部时间统一存 UTC，控制台默认显示北京时间（UTC+8）。单个采样值不单独创建 Actor 或 Kafka 记录。
 
-## 4. 上行可靠性：Kafka 首写
+## 4. 上行可靠性、优先级分流与校时快路径
 
-1. Netty 完成 TLS、握手、MQTT 解帧、大小和权限校验。跨异步边界前复制必要字段及独占字节，按所有权释放引用计数对象，不能把已释放的 `ByteBuf` 交给 Actor。
-2. `SessionActor` 分配本连接内的 `rxSeq` 和上行 `eventId`。经有界发送通道，使用规范化的「环境、租户、终端」作为稳定 Kafka Key，按源顺序写入 `aiot.ingress.raw.v1`。不按随机事件号分区。
-3. 对 QoS 1，只有 Kafka 明确成功、对应 QoS 1 前序无确认缺口、原连接代次仍有效时，才向原连接发送 `PUBACK`。按收到 PUBLISH 的顺序确认，不按 Packet ID 数值排序。`send()` 返回、内存排队或 `ActorRef.tell()` 均不代表写入成功。QoS 0 没有 PUBACK。
-4. Kafka 超时意味着结果可能未知。不得提前确认或降级为内存确认。限制在途条数、字节和等待时间；持续异常时收紧接收、必要时断开受影响的连接。设备能否补回尚未上传的数据取决于终端缓存与重连能力。
-5. 协议服务独立消费、解码并路由。坏帧可靠隔离，成功写出可恢复结果后才推进连续完成的消费位置。崩溃重放保留 `eventId`，下游幂等。终端重新发布可能有新 `eventId`，跨重发去重依赖可靠的厂商源编号；不能永久按 Packet ID 或 DUP 去重。
+### 4.1 首个拥塞点前的优先级分流
+
+为了避免车辆断网重连后的历史补传阻塞实时指令回执，**消息分级必须在 Broker 写入 Kafka 之前完成**，不能让所有上行共用单一 FIFO 主题：
+
+| 优先级 | 逻辑 Kafka 主题 | 适用消息 | 隔离策略 |
+| --- | --- | --- | --- |
+| P0（高优） | `aiot.ingress.control.v1` | RRPC 响应、下行指令回执、关键会话/安全事件 | 独立分区、独立解码消费池与最低资源保障，禁止被历史补传抢占 |
+| P1（实时） | `aiot.ingress.telemetry.v1` | 正常周期遥测、普通设备事件 | 按稳定设备键分区，独立消费组 |
+| P2（补传） | `aiot.ingress.history.v1` | 断网重连后的历史补传、后台大批量上报 | 独立限速与积压配额，允许平滑追赶 |
+
+- **分类依据**：优先依据设备发布的授权 Topic 直接分流（零业务解码开销）。若存量厂商所有上行共用同一 Topic，仅允许按产品档案启用只读固定帧头（魔数/消息类型字节）探测分流；无法在帧头区分的型号必须在产品档案中显式标注「不支持历史补传与回执分流」，不得隐含承诺实时插队。
+- **MQTT 协议顺序**：即使同一连接的消息路由到不同 Kafka 主题，对同一连接的 QoS 1 `PUBACK` 仍严格按收到 `PUBLISH` 的 `rxSeq` 顺序放行，不违反 MQTT 3.1.1 §4.6。
+
+### 4.2 Kafka 首写确认边界与校时旁路
+
+1. Netty 完成 TLS、握手、MQTT 解帧、大小和权限校验。跨异步边界前复制必要字段及独占字节，按所有权释放引用计数对象，禁止把已释放的 `ByteBuf` 交给 Actor。
+2. **MQTT 校时旁路**：针对设备通过 MQTT 发起的四时间戳校时请求，采用 QoS 0 由 Broker 本地直接记录 `t2/t3` 回复，**不写 Kafka、不经过 `aiot-protocol` 与 `aiot-core`**，避免异步队列排队抖动破坏校时精度。
+3. 普通上行由 `SessionActor` 分配本连接内的 `rxSeq` 和 `eventId`，经有界发送通道，以规范化的「环境、租户、终端」作为稳定 Kafka Key 写入对应优先级主题。不按随机事件号分区。
+4. 对 QoS 1，只有 Kafka 明确成功、对应 QoS 1 前序无确认缺口、原连接代次仍有效时，才向原连接发送 `PUBACK`。`send()` 返回、内存排队或 `ActorRef.tell()` 均不代表写入成功。QoS 0 没有 `PUBACK`。
+5. Kafka 超时意味着结果可能未知，不得提前确认或降级为内存确认。限制在途条数、字节和等待时间；持续异常时收紧接收并断开受影响连接。
+6. 协议服务独立消费、解码并路由。坏帧可靠隔离，成功写出可恢复结果后才推进连续完成的消费位置。崩溃重放保留 `eventId`，下游幂等；终端重发可能生成新 `eventId`，跨重发去重依赖厂商源编号，不能永久按 Packet ID 或 DUP 去重。
 
 ```mermaid
 sequenceDiagram
     participant D as T-Box
     participant B as Broker
-    participant K as Kafka
+    participant K as Kafka 分级主题
     participant P as 协议服务
     participant X as 应用订阅
     D->>B: PUBLISH QoS 1 + 二进制载荷
-    B->>K: 原帧和可信来源
+    B->>B: 按授权 Topic / 帧头分级
+    B->>K: 写入对应优先级主题 (control / telemetry / history)
     alt 明确写入成功
-        par 原连接满足按序确认条件
+        par 原连接按 rxSeq 有序确认
             K-->>B: 成功回调
             B-->>D: PUBACK
-        and 独立消费
+        and 分级独立消费
             K-->>P: 接入事件
             P-->>X: 通过授权分发通道输出
         end
@@ -124,90 +162,106 @@ sequenceDiagram
     end
 ```
 
-**建议生产起点**：3 个副本分布在独立故障域，`min.insync.replicas=2`、`acks=all`、`enable.idempotence=true`、`retries>0`、`max.in.flight.requests.per.connection<=5`、`unclean.leader.election.enable=false`。按目标 Kafka 版本验证选主与 ISR 语义。`acks=all` 等待当前全部同步副本，并非固定任意两个。首版按非事务幂等生产者设计；若切换事务，必须等待事务提交。
+**建议生产起点**：3 个副本分布在独立故障域，`min.insync.replicas=2`、`acks=all`、`enable.idempotence=true`、`retries>0`、`max.in.flight.requests.per.connection<=5`、`unclean.leader.election.enable=false`。按目标 Kafka 版本验证选主与 ISR 语义；`acks=all` 等待当前全部同步副本，并非固定任意两个。首版按非事务幂等生产者设计；若切换事务，必须等待事务提交。
 
-原始日志使用 `cleanup.policy=delete`，不按终端键压缩成最新一条。时间和容量窗口都要覆盖中断、追赶及重放余量。Kafka 不因消费者未读而无限保留。副本确认不代表永久保存或端到端恰好一次。扩分区会改变键映射，必须预设排空与切换边界。
+原始日志使用 `cleanup.policy=delete`，不按终端键压缩成最新一条。时间与容量窗口覆盖中断、追赶与重放余量。Kafka 不因消费者未读而无限保留；扩分区前必须预设排空与切换边界。
 
-## 5. 下行 QoS、RRPC 与重试
+## 5. 下行 QoS、RRPC、重试与内部控制面
 
-应用通过 HTTPS 指定 `endpointId`、操作和参数。Core 校验调用身份、产品能力、目标权限及期限，持久登记请求、幂等摘要、关联号和待发意图，再由插件编码。Broker 按当前连接目录定位节点，复核代次、订阅、QoS 与剩余期限。未订阅不等于离线；要求 QoS 1 而实际订阅最高仅获准 QoS 0 时，拒绝并返回 `QOS_UNAVAILABLE`，不静默降级。
+### 5.1 跨进程内部控制面契约
+
+为避免模块解耦后出现跨节点调用盲区，明确三条同步/事件控制面路径：
+
+1. **`aiot-core` → `aiot-broker` 下行投递（gRPC）**：Core 完成鉴权、登记和编码后，查询会话目录获取当前持有连接的 Broker 节点与 `epoch`，通过带截止时间的内部 gRPC 提交 `DeliverDownlink(deliveryId, sessionKey, epoch, qos, topic, payload, deadline)`。Broker 明确返回 `ACCEPTED`、`NOT_SENT_OFFLINE`、`NOT_SENT_OWNER_CHANGED`、`NOT_SENT_UNSUBSCRIBED`、`QOS_UNAVAILABLE` 或超时引发的 `UNKNOWN`。**仅在明确未发送（`NOT_SENT_*`）且未过期时允许重新寻址或退避重试**；返回 `UNKNOWN` 时先按 `deliveryId` 核查，禁止盲发另一节点。
+2. **`aiot-openapi` ↔ `aiot-core` 跨节点 RRPC 唤醒**：HTTP 请求落到任意 `aiot-openapi` 节点后，经 gRPC 提交到负责该设备分区的 `aiot-core` 节点并携带 `callerNodeId`（或维持单次双向/响应 gRPC 流）。`aiot-core` 等待设备响应经 `aiot.ingress.control.v1` 高优通道回流并完成条件更新后，立即回调 `callerNodeId` 唤醒等待中的虚拟线程。若原 `aiot-openapi` 节点重启，客户端仍可凭 `messageId` 查询最终结果。
+3. **控制面强制断连（在线踢人）**：设备禁用、凭据吊销或 Topic ACL 缩权提交后，控制面一方面通过内部广播失效各 Broker 节点的本地鉴权缓存，另一方面向会话目录中的目标 Broker 发送 `ForceDisconnect(sessionKey, minEpoch, reason)` gRPC，确保在秒级内断开存量 TCP 连接并阻止继续收发。
+
+### 5.2 下行 QoS 0 / QoS 1 与分层重试
+
+要求 QoS 1 而目标订阅最高仅获准 QoS 0 时，明确拒绝并返回 `QOS_UNAVAILABLE`，不静默降级。
 
 | 事件 | QoS 0 | QoS 1 |
 | --- | --- | --- |
-| 首次发布 | `DUP=0`，无 Packet ID | `DUP=0`，分配未占用的 Packet ID，先保存可恢复的在途记录 |
+| 首次发布 | `DUP=0`，无 Packet ID | `DUP=0`，分配空闲 Packet ID，先落可恢复的协议在途状态 |
 | 本地写出 | `SENT_UNCONFIRMED`，不等 PUBACK | `WAIT_PUBACK`，本地写入成功不代表对端确认 |
 | 明确尚未发出 | 可恢复的临时错误可限次重试 | 同左 |
 | 原持久会话恢复 | 不做协议重传 | 按协议恢复未确认交换，原包号、原顺序、`DUP=1` |
 | 无终端应用响应 | 仅满足应用重试条件才可新发布 | 先核对旧协议交换，再按应用策略决定 |
 
-**Broker 协议重传**与 **Core 应用重试**分别计数。正常连接上不因 PUBACK 计时器超时随意重发同一报文。MQTT 5 的错误 PUBACK（原因码不小于 `0x80`）也结束原交换，不能继续协议重传。成功 PUBACK 只证明 MQTT 层接受，不能标记设备操作成功。
+**Broker 协议重传**与 **Core 应用重试**分别计数。正常连接上不因 PUBACK 超时随意重发同一报文；MQTT 5 的错误 PUBACK（原因码 `>= 0x80`）也结束原交换，不再协议重传。成功 PUBACK 只证明 MQTT 层接受，不代表设备执行成功。
 
-- 同一逻辑请求保持 `messageId` 和应用幂等键；每次新派发有独立 `attemptId`、`deliveryId`。一次派发的内部重查与协议重传保持投递标识不变。应用同键同内容返回原请求，同键异文拒绝。
-- 默认仅对明确未发出的临时失败进行限次退避和抖动。已发后再次发布必须有可靠回执关联、旧交换已结束或确定不能继续、操作天然幂等或终端支持稳定操作号去重。写结果未知时先按 `deliveryId` 核实，不向另一节点盲发。
-- 持久保存策略版本、已用次数、`nextRetryAt` 和绝对截止时间。条件更新与唯一的 `(messageId, attemptNo)` 防止调度器重复领取。过期、取消、预算耗尽或已有终端结果时停止**新派发**，不擅自清除协议要求恢复的在途交换。
-- RRPC 在原调用期限内等待。已知离线立即返回，不排队；超时保留 `messageId` 和未知结果，不后台补发。设备响应经上行 Kafka 首写后关联，超时与响应条件更新竞争首次结果，迟到响应追加审计。无可靠关联能力时不支持同步调用。
-- 一次性命令不用 retained。已进入网络的字节不能撤回。要求过期绝不执行的操作，必须有终端有效期校验或已验证的等效保证；不具备则拒绝。配置、影子只对齐当前有效目标，批量任务可在首次派发前等待上线。
-
-接口分别记录受理、传输、终端响应和重试调度状态。终端响应可能早于协议确认，不得用迟到的 PUBACK 覆盖已记录的结果。协议重传次数不消耗应用尝试预算。
-
-以下以只读 RRPC 为例。设备回复本身是一条新的上行消息，与下行的 MQTT 确认无关。
+- 同一逻辑请求保持 `messageId` 和应用幂等键；每次新派发有独立 `attemptId`、`deliveryId`。应用同键同内容返回原请求，同键异文拒绝。
+- 默认仅对明确未发出的临时失败进行退避重试（含随机抖动）。已发后再次发布必须同时满足：可靠回执关联、旧交换已结束或确定不可继续、操作天然幂等或终端支持稳定操作号去重。
+- 持久保存策略版本、已用次数、`nextRetryAt` 与绝对截止时间。通过条件更新与唯一键 `(messageId, attemptNo)` 防止调度器重复领取。过期、取消、预算耗尽或已有终端结果时停止**新派发**，不擅自删除协议仍需恢复的在途记录。
+- RRPC 在原调用剩余时间内等待。已知离线立即返回，不排队；超时保留 `messageId` 与未知结果，不后台补发。超时与响应通过条件更新竞争首次结果，迟到响应追加审计。无可靠关联能力时拒绝同步调用。
+- 一次性命令禁用 retained。已发出字节无法撤回；要求过期绝不执行的操作，必须依赖终端有效期校验或等效机制，否则拒绝受理。
 
 ```mermaid
 sequenceDiagram
-    participant X as 应用
-    participant C as API 与 Core
-    participant B as Broker
+    participant X as 业务应用
+    participant A as aiot-openapi
+    participant C as aiot-core
+    participant B as aiot-broker
     participant D as T-Box
-    participant U as Kafka 与协议服务
-    X->>C: 查询固件版本
-    C->>C: 登记请求、关联号和期限
-    C->>B: 已编码的投递意图
-    B->>D: PUBLISH
+    participant KC as Kafka 高优通道 + 协议服务
+
+    X->>A: POST /v1/devices/{id}/rrpc
+    A->>C: gRPC 提交请求 (携带 callerNodeId)
+    C->>C: 登记请求、关联号、截止时间与编码
+    C->>B: gRPC DeliverDownlink (按目录直达)
+    B->>D: MQTT PUBLISH
     par 仅下行 QoS 1
         D-->>B: PUBACK
-        B-->>C: 记录协议确认
-    and 等待设备响应
+        B-->>C: 异步回报协议确认
+    and 等待终端应用响应
         alt 在截止前匹配成功
             D->>B: 独立上行响应
-            B->>U: 上行原帧首写
-            U-->>C: 解析关联号和协议结果
-            C-->>X: 返回设备响应
-        else 超时
-            C-->>X: 结果未知，可按 messageId 查询
+            B->>KC: 写入 aiot.ingress.control.v1
+            KC-->>C: 高优解析关联号与协议结果
+            C-->>A: 唤醒原等待节点并返回响应
+            A-->>X: 返回设备响应
+        else 等待超时
+            C-->>A: 返回 messageId 与结果未知
+            A-->>X: 结果未知，可按 messageId 查询
         end
     end
 ```
 
-## 6. Java 并发与集群恢复
+## 6. Java 并发、存储去热写与集群高水位治理
 
-### 6.1 两种所有权
+### 6.1 两种所有权与并发边界
 
 | 对象 | 归属与并发方式 | 变更保护 |
 | --- | --- | --- |
-| MQTT 连接 | Netty EventLoop 独占 Channel 写操作，Broker 会话目录指向当前节点 | 发送前校验 `connectionId`、连接代次 `epoch` 和可写水位 |
-| MQTT 会话 | Broker 本地 Pekko `SessionActor` 串行变更订阅、在途与确认状态 | `sessionKey` 为隔离域和 Client ID；持久会话恢复保留 `sessionId`，每次接管更新 `epoch` |
-| 设备通信状态 | Kafka 消费组分配状态分区，Core 本地 `DeviceActor` 管理请求、在线与影子状态 | 写事务检查分区所有权代次 `ownerEpoch` 和状态版本，不能把 Kafka 分区号当作连接地址 |
+| MQTT 连接 | Netty EventLoop 独占 Channel 写操作，热态目录指向当前节点 | 发送前校验 `connectionId`、连接代次 `epoch` 与可写水位 |
+| MQTT 会话 | Broker 本地 Pekko `SessionActor` 串行变更订阅、在途与确认状态 | `sessionKey` 为隔离域 + Client ID；持久恢复保留 `sessionId`，接管递增 `epoch` |
+| 设备通信状态 | Kafka 消费组分配状态分区，Core 本地 `DeviceActor` 管理在线、影子与请求 | 写事务校验分区所有权代次 `ownerEpoch` 与状态版本；不把 Kafka 分区号当作 TCP 连接地址 |
 
-采用 **Apache Pekko Typed Java API**，不自研通用 Actor 框架。首版不叠加 Cluster Sharding、Remoting 或 Pekko Persistence。跨服务传递稳定标识和消息，不传 `ActorRef`。同一终端需要共同排序的状态进入同一有序流；不承诺跨 Topic 全局有序。
+采用 **Apache Pekko Typed Java API**，首版不叠加 Cluster Sharding、Remoting 或 Pekko Persistence；跨服务只传递 Protobuf 与稳定标识，不传递 `ActorRef`。Actor 内禁止阻塞等待；阻塞式数据库与外部调用运行在独立、受并发信号量约束的虚拟线程执行器上，通过 `pipeToSelf` 带操作号、代次与版本回传 Actor。CPU 密集解码使用有界平台线程池，批量遥测不逐帧经过 `DeviceActor`。
 
-Actor 内不阻塞等待自己的回执。数据库等阻塞调用在独立、受限的虚拟线程执行器上运行，用 `pipeToSelf` 等方式把结果、操作号、代次和版本送回 Actor。对同一状态键限制并发写。CPU 密集解码使用有界执行器，遥测不逐点进入设备邮箱。Kafka 生产者即便异步发送，也可能等待元数据或缓冲，不能让它阻塞网络线程。
+### 6.2 存储冷热分层与 PostgreSQL 去热写
 
-限额按节点、应用和终端同时控制。区分交互回执、批量遥测、文件与后台重试，防止慢连接占满共享资源。监视死信、在途和最长等待；仅靠有界邮箱不能保证消息可靠。Actor 空闲停止前移交未决工作，父级确认终止再重建。监督重启不自动恢复失败的消息。
+为防止 PostgreSQL 在集中重连或高并发下行时因频繁行更新与 MVCC 膨胀成为瓶颈，明确冷热分层：
 
-### 6.2 连接接管与消费分区迁移
+- **节点级租约（Node Lease）替代连接级租约**：`node_lease` 表只维护几百个 Broker 节点的短周期心跳与 `nodeEpoch`，**禁止对百万条连接逐条写库续租**。连接归属仅在建连、接管和断连时更新，并绑定 `(ownerNode, nodeEpoch, connEpoch)`；节点租约超时即批量判定其遗留会话失去写入资格。
+- **热态会话目录与鉴权缓存**：使用 Redis/Valkey 缓存活跃连接路由与设备凭据，读取不打穿透数据库；状态权威写入仍走条件事务与代次校验，缓存不可用时按限流降级保护数据库。
+- **下行状态写入收敛**：避免单条下行消息产生 5 次以上同步分散写事务。Core 受理与尝试领取在单事务内完成；请求历史与子任务按时间/设备哈希分区表存储，并配置按期归档与分区裁剪以控制索引与 autovacuum 开销；协议层 QoS 1 在途记录按压测确定走独立分片存储或热态日志+持久化快照，并明确单库 TPS 预算上限。
 
-1. 先验证设备、隔离域、凭据和 Client ID 绑定，认证失败不得挤掉合法旧连接。新节点请求接管时，旧节点停止派发、关闭连接并移交状态。等待网络时不长期持有数据库行锁。
-2. 目录使用具备单一写入权的条件事务和保守租约。续租失败的旧节点在安全期限前停写。无法证明旧节点已失去写入资格时，延迟或拒绝接管，不凭缓存放行。旧回调不得向新连接写 ACK 或把新会话标为离线。
-3. MQTT 3.1.1 按 Clean Session 与既有状态设置 Session Present，恢复订阅和未确认交换，清理会话不清除保留消息。正常 DISCONNECT 抑制该连接遗嘱；异常断开按协议处理。Keep Alive 非零时，连续 1.5 倍该时长未收到控制报文则断开。MQTT 5 的 Clean Start、会话过期和遗嘱延迟分别映射。
-4. Core 分区撤销时停派、限时收敛并提交安全消费位置。新负责人取得新写入代次再推进。若 offset 100 未完成而 101、102 完成，不能提交 103。恢复后重新加载未决状态和截止时间。
+### 6.3 跨节点接管与高水位发布防雪崩（`aiot-cluster`）
 
-数据库代次校验和 Kafka append 并非原子操作。旧帧可能晚到，保留真实历史，投影按可信代次和版本防回滚。严格有序流必须验证旧路径排空或写入隔离，无法证明时暂停，不能依赖幂等生产者自动隔离另一节点。
+普通连接排空不能解决“高水位集群滚动发布打挂剩余节点”的容量问题（例如 3 个节点各 80% 水位时，下线 1 台会导致剩余节点冲到 120% 引发级联雪崩）。集群治理必须满足以下规则：
 
-## 7. 应用契约与首版验收
+1. **N+1 静态容量基线**：假设单节点安全水位上限为 $L_{\text{safe}}$（例如 80%），$N$ 节点集群在正常运行时的平均水位上限为 $L_{\text{safe}} \times \frac{N-1}{N}$（3 节点为 53.33%，4 节点为 60.00%，5 节点为 64.00%），以承受任意单节点突发宕机而不触发雪崩。
+2. **多维资源水位独立准入**：节点实时上报连接数、建连率、TLS 握手并发、CPU、堆内存、Netty 堆外内存、Kafka 写入延迟与在途积压。**关键维度各自设立独立阈值，不做掩盖瓶颈的加权平均**；任一关键维度超限即进入 `THROTTLED` 停止分配新连接。
+3. **发布前容量准入 + 先扩后缩（Surge Deployment）**：发布 Broker 前自动校验剩余可用安全容量；不足时拒绝滚动，必须先扩容新版本节点（如 Kubernetes `maxUnavailable: 0, maxSurge: 1`），通过四层负载均衡动态权重将新连接导向新节点，再对旧节点执行分批限速连接排空（`READY -> DRAINING -> DRAINED -> STOPPED`），并支持异常自动暂停与回滚。
+4. **连接接管与退避保护**：先验认证再接管，认证失败不踢合法旧连接。正常交接等待旧节点关闭确认（网络等待不持数据库行锁）；旧节点失联且未超过保守租约上限（控制为秒级上限）时，对重复抢连返回规范退避响应（或按连接风暴限流），避免重连放大打死目录与新节点。MQTT 3.1.1 按 Clean Session 与既有状态设置 Session Present、保留消息、遗嘱与 `1.5 × Keep Alive` 超时。
+5. **Core 分区迁移与未来单元化钩子**：Core 分区撤销时停派、限时收敛并只提交连续完成的前缀位点（100 未完成不提交 103）。数据库代次校验与 Kafka append 非原子，严格有序流须完成旧路径排空或暂停。所有设备路由键与状态索引预留 `unitId` 字段，为后续多单元隔离与南北向一致路由保留演进空间。
 
-以下接口是平台建议，不是终端协议，也不是已经发布的 API。`POST /v1/messages` 持久受理后返回 `202` 与 `messageId`，`GET /v1/messages/{messageId}` 返回请求和实际 QoS、逐次状态、重试计数、期限与最终结果。
+## 7. 应用契约、七项 P0 细化与运维观测
 
-只读异步查询示例，数值不作为全局默认值：
+以下接口是平台建议契约，非终端协议或已发布 API。`POST /v1/messages` 持久受理后返回 `202` 与 `messageId`，`GET /v1/messages/{messageId}` 返回请求/实际 QoS、逐次状态、协议重传次数、平台尝试次数、截止时间与最终结果。
+
+只读异步查询示例（数值仅作语义示范）：
 
 ```json
 {
@@ -228,23 +282,33 @@ Actor 内不阻塞等待自己的回执。数据库等阻塞调用在独立、�
 }
 ```
 
-`maxAttempts` 包含首次派发，应用只能收紧产品策略。示例中的响应超时重试仅在第 5 节条件满足时生效。
+### 7.1 服务端订阅与消息流转的交付形态
 
-`POST /v1/subscriptions` 按产品、消息类型和范围授权。应用以独立消费组接收 `aiot.uplink.v1`、`aiot.presence.v1` 和 `aiot.receipts.v1` 等逻辑事件。组内分担，组间独立。直订阅交付选定输出；精细流转只做授权过滤、投影和格式转换。没有受限输出时拒绝，不回退全量。原文、已解码信号、文件和指令权限分开授予。
+外部应用通过 `POST /v1/subscriptions` 按产品、消息类型和权限范围建立订阅，严禁访问内部 `aiot.ingress.*` 原始主题。北向按吞吐与权限分两类交付：
 
-| 必验能力 | 接口或协议入口 | 通过条件 |
+- **高吞吐全量/产品级信号流**：由 `aiot-router` 写入**对外隔离的 Kafka 集群或租户隔离 Topic（独立 Kafka ACL 控权）**，外部业务系统以各自消费组消费 `aiot.uplink.v1`、`aiot.presence.v1`、`aiot.receipts.v1` 等逻辑事件，组内分担、组间独立，避免盲目按应用复制全量 600 信号流导致存储成倍放大。
+- **细粒度字段投影与低频回调**：需按设备子集或字段裁剪的订阅，由 `aiot-router` 在分发前校验权限并完成过滤/投影后，投递至该应用专属隔离通道或受控回调接口；无受限输出时直接拒绝，不得退回全量订阅。
+
+### 7.2 首版七项 P0 能力与交互边界
+
+| 必验能力 | 接口或协议入口 | 关键约束与通过条件 |
 | --- | --- | --- |
-| 设备影子 | `GET/PATCH /v1/devices/{id}/shadow` | `desired`、`reported` 与版本独立。离线写两版，重连只同步最新值，旧确认不清除新差异，并发修改可检测冲突。 |
-| 同步请求响应（RRPC） | `POST /v1/devices/{id}/rrpc` | 并发查询倒序回复仍正确匹配；仅 PUBACK 不算执行成功；离线、超时、迟到和重复响应有独立结果。 |
-| 远程配置 | `POST /v1/configs/{id}/releases` | 支持通知、拉取、结构校验、应用确认和回退。配置中心唯一保存内容，影子只投影版本和状态；回退以新修订引用旧内容。 |
-| 批量设备任务 | `POST /v1/jobs` | 固化目标快照，逐台鉴权与检查能力，限速分批、暂停恢复、取消和逐台结果可查。调度重启不重复创建子任务。 |
-| OTA 通信 | `POST /v1/ota/notifications` | 通知获批任务、传递签名清单、追踪进度与重启后版本。终端校验签名及适配性并决定本地执行。撤销后不再通知；下载完成不等于安装成功。 |
-| 文件传输 | `POST /v1/transfers` | MQTT 协商、HTTPS 与对象存储承载大文件；仅支持 MQTT 的设备可采用受限分片。双向中断续传、授权过期、大小与 SHA-256 校验均须验证。 |
-| NTP 时间同步 | 标准 NTP/SNTP 与 MQTT 校时 | 提供独立授时端点及四时间戳校时，记录来源、时间偏差和往返质量。高延迟样本剔除，断网重连校准，TLS 建连前不能依赖尚未建立的 MQTT 通道。 |
+| 设备影子 | `GET/PATCH /v1/devices/{id}/shadow` | `desired`、`reported` 与版本独立。离线写两版，重连只同步最新值，旧确认不清除新差异，并发修改检测冲突。**受远程配置中心托管的字段在影子中只读**，防止双入口写冲突。 |
+| 同步请求响应（RRPC） | `POST /v1/devices/{id}/rrpc` | 经高优回执通道与跨节点唤醒返回；并发查询倒序回复准确匹配；仅 PUBACK 不算成功；离线、超时、迟到与重复响应独立可查。 |
+| 远程配置 | `POST /v1/configs/{id}/releases` | 支持通知、主动拉取、结构校验、应用确认与回退。配置中心唯一保存内容，影子仅投影版本与状态；回退以新修订引用旧内容。 |
+| 批量设备任务 | `POST /v1/jobs` | 固化目标快照，逐台鉴权与检查能力，限速分批、暂停恢复、取消与逐台结果可查。调度重启不重复创建子任务。 |
+| OTA 通信 | `POST /v1/ota/notifications` | 通知外部审批后的任务、传递签名清单、追踪阶段进度与重启后版本。终端自行验签与执行；撤销后不再通知；下载 100% 不等于安装成功。 |
+| 文件传输 | `POST /v1/transfers` | MQTT 协商、HTTPS + 对象存储承载大文件；仅 MQTT 设备使用受限分片。**内置并发下载令牌桶与分批签发短时 URL**，防止批量 OTA 打满回源带宽；验证双向断点续传、过期拒绝与 SHA-256 校验。 |
+| NTP 时间同步 | 标准 NTP/SNTP 与 MQTT 校时 | 提供独立授时端点，以及 **Broker 本地直回的 MQTT QoS 0 四时间戳校时**（旁路 Kafka）。记录来源、偏差与往返质量，剔除高延迟样本；TLS 建连前不能依赖尚未建立的 MQTT 通道。 |
 
-## 8. 容量模型与验证门槛
+### 7.3 全链路消息轨迹与批量掉线诊断（`aiot-trace`）
 
-设在线持续上报车辆数为 `N`，三个周期的信号数依次为 `a、b、c`，每批平均 PUBLISH 数为 `m`，每条平均 Payload 为 `s` 字节。按完整的 10 s 半开采集窗口、每信号仅属于一档、无缺样计算：
+- **因果消息轨迹**：普通采样式 OTel 链路无法保证任意指令必可查。平台对关键阶段（接入、分级入队、解码、投递、PUBACK、终端响应、重试）输出轻量级结构化轨迹摘要（含 `traceId`、`messageId`、`attemptId`、`parentStageId`、`nodeId`、`errorCode`），**按因果父子关系而非纯服务器时间戳重建时序**；摘要索引与原始载荷分层留存，控制存储成本。
+- **监控与掉线诊断**：指标按产品、固件版本、区域/单元、Broker 节点、断开原因码等受控低基数维度聚合，**禁止将百万 `endpointId` 作为 Prometheus 标签**。聚合心跳超时、正常 DISCONNECT、休眠信号与平台发布事件，区分「车辆正常休眠」与「异常批量掉线」，输出受影响范围、恢复曲线与尚未重连清单。
+
+## 8. 容量模型、最小 PoC 与验证门槛
+
+设在线持续上报车辆数为 `N`，三个周期的信号数依次为 `a、b、c`，每批平均 PUBLISH 数为 `m`，每条平均 Payload 为 `s` 字节。按完整 10 s 半开采集窗口、每信号仅属一档、无缺样计算：
 
 ```text
 a + b + c ≈ 600
@@ -256,24 +320,27 @@ PUBLISH/s      M = B × m
 每日载荷 byte  D = M × s × 86400
 ```
 
-**算例，不是实测值**：以 `N=100000`、`m=1`、`s=1024` 计算，平均 10,000 条/s，净上行 81.92 Mbit/s，每日约 884.74 GB（十进制），三副本每日约 2.65 TB。若所有车辆集中在 1 s 内发完则为 100,000 条/s。未含桩站、重传、协议开销、事件信封、压缩、索引和余量。
+**算例对照（非实测值）**：以 `N=100000`、`m=1`、24 小时持续上报为例：
 
-若另假设 `a=100、b=200、c=300`，每批 12,300 个采样值，平均 1.23 亿点/s。若每值固定 16 位，单批仅数值就需 24,600 字节。**选择原生二进制并不能证明约 1 KB 的单包足以容纳全量采样。** 两个算例分别用于网络和解码估算，不能把它们合并成已验证的负载。容量规划前必须测量实际分布。
+- **若单包 `s=1024` 字节**：平均 10,000 条/s，净上行 81.92 Mbit/s，每日约 884.74 GB（十进制），三副本约 2.65 TB/天；全车集中 1 s 发完突增至 100,000 条/s。
+- **若 `a=100、b=200、c=300`**：每批 12,300 个采样值，平均 1.23 亿点/s；按固定 16 位无压缩计算，单批纯数值即达 24,600 字节。
+- **若实机单包达 `s=25600` 字节（25 KiB）**：净上行增至 2.05 Gbit/s，每日载荷达 22.12 TB，三副本达 66.36 TB/天。
 
-| 验证项 | 必须拿到的证据 |
+上述算例未计桩站、重传、协议头、信封、压缩、索引与磁盘余量。**选择原生二进制不能证明 1 KiB 足以容纳全量采样**；立项容量必须以真实脱敏样本与压测分布为准。
+
+| 门槛阶段 | 必须拿到的证据 |
 | --- | --- |
-| 实机协议 | 各型号脱敏 CONNECT、订阅、完整采样窗口、请求与回复；确认实际协议版本、QoS、会话、去重、过期、分包及编码方式。只实现 QoS 0/1 的原型不能宣称完整 MQTT 3.1.1 兼容。 |
-| 真实负载 | 分周期信号数、每批字节与报文数的均值和 P99、峰值集中度、离线补传窗口、桩站流量、应用扇出、文件带宽和下行并发。 |
-| 协议与故障 | 使用标准 MQTT 客户端与实机交叉验证协议互通。覆盖旧连接回调迟到、会话恢复与清理、Kafka ISR 不足、确认丢失、消费未提交、重试与回执竞争。验证无提前确认、无旧状态覆盖、无静默降级。 |
-| 隔离和安全 | 终端独立凭据、TLS、轮换与吊销；终端与应用身份分离，测试环境与生产环境隔离。验证越权拒绝、操作审计、日志脱敏及原帧限期访问。 |
-| 混合压测 | 同时回放实时、补传、重连、任务、文件与 RRPC。分别记录每连接内存、建连率、Kafka 确认与 PUBACK 延迟、解码点数、回执 P95/P99、在途字节、最老积压与恢复耗时。 |
+| 1. 实机协议基线 | 首款在网型号脱敏 CONNECT、订阅、完整 10 s 采样窗口原帧、请求与回复；确认真实 MQTT 版本、单包字节数、压缩方式、能否按 Topic 分流回执，以及终端去重/过期能力。 |
+| 2. 最小技术 PoC | 验证 Java 25 LTS + Spring Boot + Netty + Apache Pekko Typed + Kafka 客户端依赖兼容；实测单机连接内存占用、节点租约下 PostgreSQL 写入预算、压缩炸弹拦截与本地校时延迟。 |
+| 3. 协议一致性与故障 | 使用独立标准 MQTT 客户端与实机交叉验证首版目标协议子集（拒绝未实现特性并返回规范错误码）；注入历史积压下的 RRPC 响应、旧连接回调迟到、节点失联租约超时、Kafka ISR 不足、确认丢失、消费未提交与在线踢人。 |
+| 4. 高水位发布与压测 | 在 3–5 节点集群高水位下验证发布前容量准入拒绝、先扩后缩（Surge）、动态权重与分批排空，确认剩余节点不发生级联雪崩；叠加实时、补传、重连、OTA 并发下载与 RRPC 混合压测，分别给出云内 P95/P99、最老积压、消息轨迹查询耗时与恢复时长。 |
 
-发生积压时按应用预警、限流、扩容或在授权下归档。若超过保留窗口，显式报告缺口。监控、指标和追踪可采用 OpenTelemetry、Prometheus、Grafana。未完成实机与混合负载验证前，不给出节点数、百万连接、固定延迟或可用性承诺。
+未完成以上四项门槛前，不对节点数量、百万在线连接、固定毫秒延迟或 99.99% 可用性做对外承诺。
 
 ## 9. 参考依据
 
 - [OASIS MQTT 3.1.1](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html) 与 [MQTT 5.0](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)：连接、投递、重传和顺序，重点为 §§3.1、3.3、3.8、4.3、4.4、4.6。
-- [Kafka Producer](https://kafka.apache.org/41/configuration/producer-configs/) 与 [Topic 配置](https://kafka.apache.org/41/configuration/topic-configs/)：确认、幂等、复制与保留。具体参数按部署版本验证。
-- [Netty MQTT](https://netty.io/4.2/api/io/netty/handler/codec/mqtt/package-summary.html)、[Pekko Typed 交互](https://pekko.apache.org/docs/pekko/current/typed/interaction-patterns.html) 与 [邮箱](https://pekko.apache.org/docs/pekko/current/typed/mailboxes.html)：编解码、异步处理和背压边界。
-- [TBMQ 架构](https://tbmq.io/docs/architecture/)、[ThingsBoard Actor](https://thingsboard.io/docs/reference/architecture/actor-system/)、[IoT Gateway](https://thingsboard.io/docs/iot-gateway/what-is-thingsboard-iot-gateway/)：借鉴可靠接入、设备状态隔离和协议转换，不依赖这些服务部署。
-- [阿里云物联网平台功能](https://help.aliyun.com/zh/iot/product-overview/features)、[物模型](https://help.aliyun.com/zh/iot/user-guide/what-is-a-tsl-model)、[消息流转](https://help.aliyun.com/zh/iot/user-guide/compare-data-forwarding-features)：仅参考产品与应用接口的职责划分，不要求接入阿里云或改造为 Alink。
+- [Kafka Producer](https://kafka.apache.org/41/configuration/producer-configs/) 与 [Topic 配置](https://kafka.apache.org/41/configuration/topic-configs/)：确认、幂等、复制与保留，具体参数按部署版本验证。
+- [Netty MQTT](https://netty.io/4.2/api/io/netty/handler/codec/mqtt/package-summary.html)、[Pekko Typed 交互](https://pekko.apache.org/docs/pekko/current/typed/interaction-patterns.html) 与 [邮箱](https://pekko.apache.org/docs/pekko/current/typed/mailboxes.html)：编解码、异步处理与背压边界。
+- [TBMQ 架构](https://tbmq.io/docs/architecture/)、[ThingsBoard Actor](https://thingsboard.io/docs/reference/architecture/actor-system/)、[IoT Gateway](https://thingsboard.io/docs/iot-gateway/what-is-thingsboard-iot-gateway/)：借鉴可靠接入、设备状态隔离与协议转换，不依赖这些服务部署。
+- [阿里云物联网平台功能](https://help.aliyun.com/zh/iot/product-overview/features)、[物模型](https://help.aliyun.com/zh/iot/user-guide/what-is-a-tsl-model)、[消息流转](https://help.aliyun.com/zh/iot/user-guide/compare-data-forwarding-features)：仅参考产品、设备与应用接口的职责划分，不要求接入阿里云或改造为 Alink。
