@@ -10,7 +10,7 @@ AIoT 负责让授权终端与云端应用可靠地交换信令，并提供通用
 
 | 状态 | 内容 |
 | --- | --- |
-| 已确定 | 纯 Java 技术栈（不设跨语言异构抽象），车云专用 `aiot-broker`，Java 25 LTS、Netty、Apache Pekko Typed；上行原帧分级首写 Kafka；MQTT Payload 采用原生二进制；下行支持 QoS 0、QoS 1 与分层重试；全局消息 ID 统一采用本地生成的 UUIDv7。 |
+| 已确定 | 纯 Java 技术栈（不设跨语言异构抽象），车云专用 `aiot-broker`，Java 25 LTS、Netty、Apache Pekko Typed；终端先请求 HTTPS 调度接口获取 MQTT LB 地址再建连；上行原帧分级首写 Kafka；MQTT Payload 采用原生二进制；下行支持 QoS 0、QoS 1 与分层重试；全局消息 ID 统一采用本地生成的 UUIDv7。 |
 | 已确定 | 首版七项 P0：设备影子、同步请求响应（RRPC）、远程配置、批量设备任务、OTA 通信、文件传输、NTP 时间同步。 |
 | 已确定 | 移出平台范围：不包含可视化规则编排、设备模拟器、远程运维隧道；运营商专网/APN/GRE/智能 DNS 就近接入由网络架构负责，平台负责建连后的接入治理与路由。 |
 | 建议实现 | Spring Boot 管理服务生命周期；内部使用 Protobuf（用于紧凑二进制序列化与前向模式演进）；PostgreSQL 仅承接持久化控制面元数据与任务记录，配合节点级租约与热态缓存去热写；对象存储承载大文件。 |
@@ -30,7 +30,7 @@ flowchart LR
     KT[("Kafka 实时遥测 /<br/>历史补传分级日志")]
     P["aiot-protocol<br/>厂商编解码与压缩护栏"]
     C["aiot-core<br/>DeviceActor / 请求与任务"]
-    G["aiot-cluster<br/>水位准入与发布排空"]
+    G["aiot-cluster<br/>HTTP 调度 / 水位准入 / 排空"]
     R["aiot-router<br/>对外订阅与配置化流转"]
     A["aiot-openapi<br/>应用接入与唤醒"]
     T["aiot-trace<br/>因果轨迹与掉线诊断"]
@@ -39,7 +39,8 @@ flowchart LR
     M[("Redis/Valkey<br/>热态目录与缓存")]
     F[("文件服务 / 对象存储")]
 
-    D -->|MQTT 二进制上行| B
+    D -->|1. HTTPS 获取 LB 地址| G
+    D -->|2. MQTT 二进制上行| B
     B -.->|QoS 0 校时本地直回| D
     B -->|回执与关键事件| KC
     B -->|遥测与补传分级首写| KT
@@ -69,7 +70,7 @@ flowchart LR
 | `aiot-broker` | 终止 TCP/TLS 与 MQTT，认证、会话、订阅、遗嘱、保留消息、上行优先级分流、协议在途与重传、本地 MQTT 校时快路径。复用 Netty 编解码器；不解析车载业务信号。 |
 | `aiot-protocol` | 按产品修订选择插件，验帧、解码、编码、提取响应关联号；执行压缩/大包护栏。只做协议转换，不判定行业业务结果。 |
 | `aiot-core` | 维护逻辑在线状态、设备影子、应用请求、下行重试调度、远程配置、批量任务与 OTA 通信状态机；不持有 Netty Channel，不复制 Broker 协议队列。 |
-| `aiot-cluster` | 节点注册、多维水位评估、发布前容量准入检查、先扩后缩（Surge）协调、分批连接排空与过载保护，防止高水位发布引发级联雪崩。 |
+| `aiot-cluster` | 节点注册、无状态 HTTP 接入调度（分配主备 MQTT LB 入口）、多维水位评估、发布前容量准入检查、先扩后缩（Surge）协调、分批连接排空与过载保护，防止高水位发布与重连风暴引发级联雪崩。 |
 | `aiot-router` | 按应用授权将信号/事件投递至对外隔离 Kafka 主题或受控推送通道；提供配置化过滤、字段投影与格式转换，不触发行业业务动作。 |
 | `aiot-openapi` | 应用身份、授权、限流、幂等受理、跨节点 RRPC 等待唤醒、查询与操作审计。应用指定终端和操作，不指定任意下行 Topic。 |
 | `aiot-trace` | 采集精简的因果阶段摘要（支持按 `traceId/messageId` 全链路可查）与按型号/版本/节点/原因码聚合的批量掉线诊断，不以百万 `endpointId` 作为监控指标标签。 |
@@ -270,6 +271,18 @@ sequenceDiagram
 3. **发布前容量准入 + 先扩后缩（Surge Deployment）**：发布 Broker 前自动校验剩余可用安全容量；不足时拒绝滚动，必须先扩容新版本节点（如 Kubernetes `maxUnavailable: 0, maxSurge: 1`），通过四层负载均衡动态权重将新连接导向新节点，再对旧节点执行分批限速连接排空（`READY -> DRAINING -> DRAINED -> STOPPED`），并支持异常自动暂停与回滚。
 4. **连接接管与退避保护**：先验认证再接管，认证失败不踢合法旧连接。正常交接等待旧节点关闭确认（网络等待不持数据库行锁）；旧节点失联且未超过保守租约上限（控制为秒级上限）时，对重复抢连返回规范退避响应（或按连接风暴限流），避免重连放大打死目录与新节点。MQTT 3.1.1 按 Clean Session 与既有状态设置 Session Present、保留消息、遗嘱与 `1.5 × Keep Alive` 超时。
 5. **Core 分区迁移与未来单元化钩子**：Core 分区撤销时停派、限时收敛并只提交连续完成的前缀位点（100 未完成不提交 103）。数据库代次校验与 Kafka append 非原子，严格有序流须完成旧路径排空或暂停。所有设备路由键与状态索引预留 `unitId` 字段，为后续多单元隔离与南北向一致路由保留演进空间。
+
+### 6.4 HTTP 接入调度（Bootstrap Endpoint）与车辆路由
+
+终端接入采用**两阶段建连**：T-Box 等终端先请求固定的 HTTPS 接入调度接口（如 `POST /v1/bootstrap/endpoint`），按车型、批次、灰度策略、部署单元（`unitId`）及集群多维水位获取当前获准接入的 MQTT LB 地址，再与目标 LB 建立 MQTT over TLS 长连接。
+
+响应契约建议包含：主备顺序的 LB 域名列表（`host:port`）、归属 `unitId` / 路由池版本、缓存有效期 `ttlSeconds`、推荐 `keepAliveSeconds`、以及拥塞时的重连退避参数（`retryAfterMs`、`jitterMs`）。落地时必须遵守五条防雪崩约束：
+
+1. **客户端缓存优先，禁止闪断必查 HTTP**：终端本地持久化缓存 LB 列表与 TTL；普通弱网闪断直接重连本地未过期的 LB，**仅在首次开机、缓存过期、连续建连失败 N 次、或收到 Broker 明确迁移/拒连信号时**重新请求调度接口，防止十万车辆同时断网打爆 HTTP 调度服务。
+2. **只下发 LB 域名，不下发单个 Broker Pod IP**：保留四层 LB 对单节点摘除和扩缩容的透明性，同时确保下发域名被受信任 CA 证书的 SAN 覆盖，避免 TLS 主机名校验失败。
+3. **无状态独立部署与缓存兜底**：调度接口与业务 OpenAPI 隔离部署，路由规则与集群水位读本地热缓存并异步刷新，不让数据库短暂抖动阻断全网终端建连。
+4. **鉴权防探测与 Broker 二次归属校验**：调度接口强制 HTTPS + mTLS 或带 `timestamp + nonce` 的设备凭据签名，不暴露内部节点拓扑；终端连入目标 LB 后，Broker 仍须独立完成认证并校验设备是否归属当前池/单元，旧缓存连错池时拒绝连接并指示终端重新 Bootstrap。
+5. **在线车辆主动迁移闭环**：执行灰度切流、跨池扩容或单元容灾时，先在调度中心切换目标车辆的 LB 映射，再由旧池 Broker 按 6.3 节分批限速断开（支持 MQTT 5 时可附带 `Server moved / Use another server` 原因码），终端按退避抖动重新请求 Bootstrap 拿到新 LB 并恢复会话。
 
 ## 7. 应用契约、七项 P0 细化与运维观测
 
