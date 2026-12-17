@@ -4,7 +4,7 @@
 
 **Goal:** 建立 AIoT 纯 Java 25 多模块 Maven 骨架，完成最小技术 PoC 与单节点 `aiot-broker` 核心链路（Netty 4.2 + Apache Pekko Typed 2.0 + UUIDv7 + 上行三级分流 + 有序 PUBACK 屏障 + 本地 MQTT 校时快路径 + 防压缩炸弹护栏 + 非阻塞日志与 Linux/JVM 调优基线）。
 
-**Architecture:** 本计划对应 [V1.1 架构设计](../specs/2026-12-17-aiot-architecture-design.md) 第 8 节的「门槛 2：最小技术 PoC」与单节点协议内核基线。`aiot-common` 承载无外部依赖的 UUIDv7 标识、不可变接入模型与流式解压护栏；`aiot-broker` 通过 Netty 4.2（Linux 优先 Epoll、自适应接收缓冲、池化内存与零阻塞 `EventLoop`）将不可变字节载荷交给 Pekko Typed `SessionActor`，再经有界异步生产者按优先级写入 Kafka 并在确认前缀连续时放行 `PUBACK`。跨节点接管（`aiot-cluster`）、厂商私有解码（`aiot-protocol`）与七项 P0 设备运维（`aiot-core`/`aiot-openapi`/`aiot-router`/`aiot-trace`）拆分为独立后续计划，避免单计划膨胀。
+**Architecture:** 本计划对应 [V1.2 架构设计](../specs/2026-12-17-aiot-architecture-design.md) 第 8 节的「门槛 2：最小技术 PoC」与单节点协议内核基线。`aiot-common` 承载无外部依赖的 UUIDv7 标识、不可变接入模型与流式解压护栏；`aiot-broker` 通过 Netty 4.2（Linux 优先 Epoll、自适应接收缓冲、池化内存与零阻塞 `EventLoop`）将不可变字节载荷交给 Pekko Typed `SessionActor`，再经有界异步生产者按优先级写入 Kafka 并在确认前缀连续时放行 `PUBACK`。Broker 集群化（Redis 会话目录、JWT 验签、连接抢占）、`aiot-bootstrap` 与 `aiot-platform`（厂商私有解码与七项 P0 设备运维）拆分为独立后续计划，避免单计划膨胀。
 
 **Tech Stack:** Java 25 LTS、Maven 3.9+、Spring Boot `4.0.10`、Netty `4.2.22.Final`、Apache Pekko Typed `2.0.0`（Scala 2.13 目标）、Apache Kafka Clients `4.4.0`、`uuid-creator` `6.1.1`、Logback（`neverBlock=true`）、JUnit 5。
 
@@ -1337,7 +1337,7 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
             return this;
         }
         if (msg.rxSeq() > 0) {
-            // QoS 1 持久化失败或未知：禁止提前 PUBACK，断开原连接让持久会话恢复
+            // QoS 1 持久化失败或未知：禁止提前 PUBACK，断开原连接，由终端重连后重发
             outboundSink.closeConnection(currentEpoch, "Kafka persistence failed: " + msg.cause().getMessage());
             return Behaviors.stopped();
         }
@@ -2053,7 +2053,7 @@ git commit -m "feat(broker): wire Netty 4.2 Epoll/NIO server, local time-sync fa
 - Create: `docs/ops/linux-jvm-tuning-baseline.md`
 
 **Interfaces:**
-- Consumes: `BrokerNettyConfig`、`logback-spring.xml`、V1.1 第 6 与第 8 节
+- Consumes: `BrokerNettyConfig`、`logback-spring.xml`、V1.2 第 6 与第 8 节
 - Produces: 可直接对照执行的 Linux 内核参数、JVM ZGC/堆外内存参数、Netty 诊断项与 PoC 退出门槛清单
 
 - [ ] **Step 1: 创建 `docs/ops/linux-jvm-tuning-baseline.md`**
@@ -2074,7 +2074,7 @@ git commit -m "feat(broker): wire Netty 4.2 Epoll/NIO server, local time-sync fa
 ## 2. JVM（Java 25 LTS）与 Netty 参数
 
 - GC 选型：PoC 优先对比 **Generational ZGC**（`-XX:+UseZGC`）与 G1GC，重点观测心跳集中到达期与重连期的停顿毛刺（防止长 STW 误触发大量 1.5×KeepAlive 断开）。
-- 堆外内存上限：显式设置 `-XX:MaxDirectMemorySize`（例如与堆内存独立预算并纳入 `aiot-cluster` 多维水位），监控 Netty `PooledByteBufAllocator.DEFAULT.metric().usedDirectMemory()`。
+- 堆外内存上限：显式设置 `-XX:MaxDirectMemorySize`（与堆内存独立预算，并作为 Broker 自保护阈值之一），监控 Netty `PooledByteBufAllocator.DEFAULT.metric().usedDirectMemory()`。
 - 内存泄漏检查：单元与集成测试强制 `-Dio.netty.leakDetection.level=PARANOID`，预发压测使用 `SIMPLE` / `ADVANCED`。
 - 异步日志防阻塞：Logback `AsyncAppender` 必须保持 `<neverBlock>true</neverBlock>`；若切换 Log4j2 必须设置 `AsyncQueueFullPolicy=Discard`，严禁磁盘 WIO 抖动卡死 `EventLoop`。
 - KeepAlive 边界：产品档案默认收敛至 `30s..300s`，防止过短引发信令风暴、过长被运营商 NAT 静默踢掉或使定时对象长期驻留老年代。
@@ -2106,6 +2106,6 @@ git commit -m "docs(ops): add Linux, Java 25 JVM, and Netty 4.2 tuning baseline 
 
 ## 后续分期计划（独立拆分，不在本计划范围内）
 
-- **Phase 2**：`aiot-cluster`（节点级租约 `node_lease`、跨节点会话接管、先扩后缩发布协调、多维水位与动态权重）。
-- **Phase 3**：`aiot-protocol`（二进制插件注册表与脱敏黄金样例回归）+ `aiot-core`（`DeviceActor`、下行 gRPC `DeliverDownlink`/`ForceDisconnect`、跨节点 RRPC 唤醒与七项 P0 完整状态机）。
-- **Phase 4**：`aiot-router`（对外隔离 Kafka 与受控投影）、`aiot-openapi`（应用鉴权/限流/审计）与 `aiot-trace`（因果消息轨迹与批量掉线诊断）。
+- **Phase 2**：Broker 集群化（Redis 会话目录与节点心跳、JWT 本地验签与吊销名单、连接抢占与 `ForceDisconnect`、四个自保护阈值、`preStop` 限速排空）与 `aiot-bootstrap`。
+- **Phase 3**：`aiot-platform` 的 `aiot-protocol`（二进制插件注册表与脱敏黄金样例回归）与 `aiot-core`（下行 gRPC `DeliverDownlink`、应用层重试、Redis 唤醒的 RRPC、通知加回执状态机与七项 P0）。
+- **Phase 4**：`aiot-platform` 的 `aiot-router`（固定对外 Kafka Topic 与 ACL）与 `aiot-openapi`（应用鉴权、限流、审计、按 `messageId` 的阶段查询）。
