@@ -10,7 +10,7 @@ AIoT 负责让授权终端与云端应用可靠地交换信令，并提供通用
 
 | 状态 | 内容 |
 | --- | --- |
-| 已确定 | 纯 Java 技术栈（不设跨语言异构抽象），车云专用 `aiot-broker`，Java 25 LTS、Netty、Apache Pekko Typed；终端先请求 HTTPS 调度接口获取 MQTT LB 地址再建连；上行原帧分级首写 Kafka；MQTT Payload 采用原生二进制；下行支持 QoS 0、QoS 1 与分层重试；全局消息 ID 统一采用本地生成的 UUIDv7。 |
+| 已确定 | 纯 Java 技术栈（不设跨语言异构抽象），车云专用 `aiot-broker`，Java 25 LTS、Netty、Apache Pekko Typed；终端先请求 HTTPS 调度接口用根身份换取主备 MQTT LB 域名与短期非对称 JWT，Broker 本地验签建连；上行原帧分级首写 Kafka；MQTT Payload 采用原生二进制；下行支持 QoS 0、QoS 1 与分层重试；全局消息 ID 统一采用本地生成的 UUIDv7。 |
 | 已确定 | 首版七项 P0：设备影子、同步请求响应（RRPC）、远程配置、批量设备任务、OTA 通信、文件传输、NTP 时间同步。 |
 | 已确定 | 移出平台范围：不包含可视化规则编排、设备模拟器、远程运维隧道；运营商专网/APN/GRE/智能 DNS 就近接入由网络架构负责，平台负责建连后的接入治理与路由。 |
 | 建议实现 | Spring Boot 管理服务生命周期；内部使用 Protobuf（用于紧凑二进制序列化与前向模式演进）；PostgreSQL 仅承接持久化控制面元数据与任务记录，配合节点级租约与热态缓存去热写；对象存储承载大文件。 |
@@ -272,17 +272,20 @@ sequenceDiagram
 4. **连接接管与退避保护**：先验认证再接管，认证失败不踢合法旧连接。正常交接等待旧节点关闭确认（网络等待不持数据库行锁）；旧节点失联且未超过保守租约上限（控制为秒级上限）时，对重复抢连返回规范退避响应（或按连接风暴限流），避免重连放大打死目录与新节点。MQTT 3.1.1 按 Clean Session 与既有状态设置 Session Present、保留消息、遗嘱与 `1.5 × Keep Alive` 超时。
 5. **Core 分区迁移与未来单元化钩子**：Core 分区撤销时停派、限时收敛并只提交连续完成的前缀位点（100 未完成不提交 103）。数据库代次校验与 Kafka append 非原子，严格有序流须完成旧路径排空或暂停。所有设备路由键与状态索引预留 `unitId` 字段，为后续多单元隔离与南北向一致路由保留演进空间。
 
-### 6.4 HTTP 接入调度（Bootstrap Endpoint）与车辆路由
+### 6.4 HTTP 接入调度（Bootstrap Endpoint）与双层 JWT 鉴权
 
-终端接入采用**两阶段建连**：T-Box 等终端先请求固定的 HTTPS 接入调度接口（如 `POST /v1/bootstrap/endpoint`），按车型、批次、灰度策略、部署单元（`unitId`）及集群多维水位获取当前获准接入的 MQTT LB 地址，再与目标 LB 建立 MQTT over TLS 长连接。
+终端接入采用**两阶段建连 + 双层鉴权**：T-Box 等终端先凭长期根身份请求固定的 HTTPS 接入调度接口（如 `POST /v1/bootstrap/endpoint`），按车型、批次、灰度策略、部署单元（`unitId`）及集群多维水位获取当前获准接入的主备 MQTT LB 域名与短期非对称 JWT，再携带该 JWT 与目标 LB 建立 MQTT over TLS 长连接。
 
-响应契约建议包含：主备顺序的 LB 域名列表（`host:port`）、归属 `unitId` / 路由池版本、缓存有效期 `ttlSeconds`、推荐 `keepAliveSeconds`、以及拥塞时的重连退避参数（`retryAfterMs`、`jitterMs`）。落地时必须遵守五条防雪崩约束：
+响应契约建议包含：主备顺序的 LB 域名列表（`host:port`）、短期 JWT（签入 `sub`=`endpointId`、`scope`、`tenantId`、`unitId`、`productRevision`、`aclVersion`、`jti`、带随机抖动的 `exp`）、缓存有效期 `ttlSeconds`、推荐 `keepAliveSeconds`、以及拥塞时的重连退避参数（`retryAfterMs`、`jitterMs`）。落地时必须遵守六条防雪崩与安全约束：
 
-1. **客户端缓存优先，禁止闪断必查 HTTP**：终端本地持久化缓存 LB 列表与 TTL；普通弱网闪断直接重连本地未过期的 LB，**仅在首次开机、缓存过期、连续建连失败 N 次、或收到 Broker 明确迁移/拒连信号时**重新请求调度接口，防止十万车辆同时断网打爆 HTTP 调度服务。
+1. **客户端缓存优先，禁止闪断必查 HTTP**：终端本地持久化缓存 LB 列表、JWT 与 TTL；普通弱网闪断直接重连本地未过期的 LB，**仅在首次开机、缓存或 JWT 临近过期、连续建连失败 N 次、或收到 Broker 明确迁移/拒连信号时**重新请求调度接口，防止十万车辆同时断网打爆 HTTP 调度服务。
 2. **只下发 LB 域名，不下发单个 Broker Pod IP**：保留四层 LB 对单节点摘除和扩缩容的透明性，同时确保下发域名被受信任 CA 证书的 SAN 覆盖，避免 TLS 主机名校验失败。
 3. **无状态独立部署与缓存兜底**：调度接口与业务 OpenAPI 隔离部署，路由规则与集群水位读本地热缓存并异步刷新，不让数据库短暂抖动阻断全网终端建连。
-4. **鉴权防探测与 Broker 二次归属校验**：调度接口强制 HTTPS + mTLS 或带 `timestamp + nonce` 的设备凭据签名，不暴露内部节点拓扑；终端连入目标 LB 后，Broker 仍须独立完成认证并校验设备是否归属当前池/单元，旧缓存连错池时拒绝连接并指示终端重新 Bootstrap。
-5. **在线车辆主动迁移闭环**：执行灰度切流、跨池扩容或单元容灾时，先在调度中心切换目标车辆的 LB 映射，再由旧池 Broker 按 6.3 节分批限速断开（支持 MQTT 5 时可附带 `Server moved / Use another server` 原因码），终端按退避抖动重新请求 Bootstrap 拿到新 LB 并恢复会话。
+4. **双层鉴权与非对称本地验签**：
+   - **换票层（Bootstrap）**：强制 HTTPS + **mTLS 一机一证（PKI X.509）**，低算力终端可采用 **一机一密（HMAC-SHA256 + `timestamp` + `nonce` 防重放）**，不暴露内部节点拓扑。
+   - **建连层（MQTT `CONNECT`）**：JWT 放入 `Password` 字段（仍走 TLS），采用非对称 **Ed25519（EdDSA）或 ES256**——仅 Bootstrap 持有私钥签发，Broker 用本地内存多版本公钥（按 Header `kid` 平滑轮换）**零数据库穿透验签**，并校验 `unitId` 是否归属本池/本单元，旧缓存连错池时拒绝连接并触发终端重拉 Bootstrap。签发与验签均以云端时钟为准，不受车端上电时钟偏差影响。
+5. **防集中过期与轻量级即时吊销**：签发 `exp` 叠加随机抖动（如 `24h ± 2h`）；`CONNECT` 阶段严格拒收过期 JWT，存量合法长连接禁止按 `exp` 一刀切同步踢断。设备禁用或凭据吊销时，控制面一方面通过第 5.1 节 `ForceDisconnect` gRPC 秒级踢断在线连接，另一方面将 `endpointId`/`jti` 写入轻量级吊销黑名单（TTL 仅覆盖 JWT 最大有效期，经 Redis/事件广播同步到各 Broker 本地内存），确保被吊销终端无法用旧 JWT 重连。
+6. **在线车辆主动迁移闭环**：执行灰度切流、跨池扩容或单元容灾时，先在调度中心切换目标车辆的 LB 映射，再由旧池 Broker 按 6.3 节分批限速断开（支持 MQTT 5 时可附带 `Server moved / Use another server` 原因码），终端按退避抖动重新请求 Bootstrap 拿到新 LB 与新 JWT 并恢复会话。
 
 ## 7. 应用契约、七项 P0 细化与运维观测
 
