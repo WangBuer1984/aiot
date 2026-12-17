@@ -10,7 +10,7 @@ AIoT 负责让授权终端与云端应用可靠地交换信令，并提供通用
 
 | 状态 | 内容 |
 | --- | --- |
-| 已确定 | 纯 Java 技术栈（不设跨语言异构抽象），车云专用 `aiot-broker`，Java 25 LTS、Netty、Apache Pekko Typed；上行原帧分级首写 Kafka；MQTT Payload 采用原生二进制；下行支持 QoS 0、QoS 1 与分层重试。 |
+| 已确定 | 纯 Java 技术栈（不设跨语言异构抽象），车云专用 `aiot-broker`，Java 25 LTS、Netty、Apache Pekko Typed；上行原帧分级首写 Kafka；MQTT Payload 采用原生二进制；下行支持 QoS 0、QoS 1 与分层重试；全局消息 ID 统一采用本地生成的 UUIDv7。 |
 | 已确定 | 首版七项 P0：设备影子、同步请求响应（RRPC）、远程配置、批量设备任务、OTA 通信、文件传输、NTP 时间同步。 |
 | 已确定 | 移出平台范围：不包含可视化规则编排、设备模拟器、远程运维隧道；运营商专网/APN/GRE/智能 DNS 就近接入由网络架构负责，平台负责建连后的接入治理与路由。 |
 | 建议实现 | Spring Boot 管理服务生命周期；内部使用 Protobuf（用于紧凑二进制序列化与前向模式演进）；PostgreSQL 仅承接持久化控制面元数据与任务记录，配合节点级租约与热态缓存去热写；对象存储承载大文件。 |
@@ -114,6 +114,20 @@ flowchart LR
 | 信号列 | `signalId, values, validity, offsetsMs` | 等间隔按起点和索引还原，非等间隔保留实际偏移；采用紧凑基本类型数组。 |
 
 内部时间统一存 UTC，控制台默认显示北京时间（UTC+8）。单个采样值不单独创建 Actor 或 Kafka 记录。
+
+### 3.3 标识体系与 UUIDv7 生成规范
+
+平台不引入中心化远程发号服务、Redis `INCR` 或数据库自增来生成消息 ID，避免把单点网络调用引入高并发接入链路。五类标识严格区分作用域，不得混用：
+
+| 标识类别 | 作用域 | 生成方式 | 存储与传输规范 |
+| --- | --- | --- | --- |
+| `eventId` / `messageId` / `traceId` / `deliveryId` | 全局唯一 | **本地生成 UUIDv7**（RFC 9562，48 位毫秒时间戳 + 单调计数 + 随机位），无需分配 `workerId`，支持 K8s 先扩后缩零运维与抗时钟回拨 | PostgreSQL 存原生 `uuid`（顺序写入减少 B+Tree 页分裂），Protobuf 存固定 16 字节 `bytes`，OpenAPI 返回标准字符串 |
+| `Packet ID` | 单 MQTT 会话单向（`1..65535`） | `SessionActor` 本地串行分配，收到 `PUBACK` 后回收复用 | 仅用于 MQTT 协议帧，绝不作为全局业务 ID |
+| 车端协议流水号（`protocolSeq`） | 单设备（通常 2～4 字节） | 按设备局部递增，在 `aiot-core` 维护 `(endpointId, sessionEpoch, protocolSeq) -> messageId` 短期映射 | 适配 T-Box 紧凑二进制帧头，收到响应后先反查云端 `messageId` |
+| `rxSeq` | 单网络连接 | `SessionActor` 本地单调递增 | 仅用于约束同连接 QoS 1 的 `PUBACK` 按序放行 |
+| `epoch` / `nodeEpoch` / `ownerEpoch` | 单会话 / 单节点 / 单分区 | **PostgreSQL 条件事务单调递增** | 用于防脑裂与屏蔽旧回调，不得用本机时间戳或随机数替代 |
+
+UUIDv7 内嵌时间戳仅用于顺序存储局部性，不作为跨节点严格因果顺序依据（因果顺序由 `parentStageId` 与强一致 `epoch` 保证）；跨终端重传的业务去重仍依赖厂商报文中的稳定源编号，不能仅靠新生成的 `eventId` 判重。
 
 ## 4. 上行可靠性、优先级分流与校时快路径
 
