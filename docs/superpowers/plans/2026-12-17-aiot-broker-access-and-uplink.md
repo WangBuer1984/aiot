@@ -4,7 +4,7 @@
 
 **Goal:** 交付一个可运行的 `aiot-broker`：终端携带 Bootstrap 签发的 JWT 通过 MQTT 3.1.1 over TLS 建连，上行原帧分级首写 Kafka 并按序确认，连接的上下线写成会话事件，会话归属登记在 Redis 会话目录。
 
-**Architecture:** 对应[架构设计 V1.2](../specs/2026-12-17-aiot-architecture-design.md) 的 `aiot-broker` 部署单元，覆盖第 4 节（上行可靠性、分级与校时）、第 6.2 节（会话目录与节点心跳）、第 6.3 节第 4、5 条（同节点抢占、连接内会话）与第 6.4 节第 5、6 条（本地验签、吊销名单）。Netty 负责 TLS、MQTT 编解码与入站校验，把不可变的字节载荷交给每连接一个的 Pekko Typed `SessionActor`；Actor 经有界发送通道写入对应优先级的 Kafka Topic，确认前缀连续后才回 `PUBACK`。Broker 只依赖 Kafka 与 Redis，不连接 PostgreSQL。本计划是[实施路线图](2026-12-17-aiot-implementation-roadmap.md)六份计划中的第一份。
+**Architecture:** 对应[架构设计 V1.2](../specs/2026-12-17-aiot-architecture-design.md) 的 `aiot-broker` 部署单元，覆盖第 5 节（上行可靠性、分级与校时）、第 7.2 节（会话目录与节点心跳）、第 7.3 节第 4、5 条（同节点抢占、连接内会话）与第 7.4 节第 5、6 条（本地验签、吊销名单）。Netty 负责 TLS、MQTT 编解码与入站校验，把不可变的字节载荷交给每连接一个的 Pekko Typed `SessionActor`；Actor 经有界发送通道写入对应优先级的 Kafka Topic，确认前缀连续后才回 `PUBACK`。Broker 只依赖 Kafka 与 Redis，不连接 PostgreSQL。本计划是[实施路线图](2026-12-17-aiot-implementation-roadmap.md)六份计划中的第一份。
 
 **Tech Stack:** Java 25 LTS、Maven 3.9+、Spring Boot `4.0.10`、Netty `4.2.22.Final`、Apache Pekko Typed `2.0.0`（Scala 2.13）、Kafka 客户端 `4.4.0`、Lettuce `6.8.2.RELEASE`（由 Spring Boot 管理）、`nimbus-jose-jwt` `10.11.1`、Protobuf `4.37.0`、`uuid-creator` `6.1.1`、JUnit 5、Testcontainers `2.0.5`（由 Spring Boot 管理）。
 
@@ -33,7 +33,7 @@
 
 ## 本计划做出的设计取舍
 
-规格没有细化、由本计划定下的实现细节，后续计划以此为准。其中 `epoch` 的取值与 Redis 部署形态已同步写回规格第 3.3 节与第 6.2 节。
+规格没有细化、由本计划定下的实现细节，后续计划以此为准。其中 `epoch` 的取值与 Redis 部署形态已同步写回规格第 4.3 节与第 7.2 节。
 
 | 取舍 | 做法 | 原因 |
 | --- | --- | --- |
@@ -5519,16 +5519,16 @@ git commit -m "docs(ops): aiot-broker 接入与上行运行手册"
 
 | 规格条目 | 实现位置 |
 | --- | --- |
-| 3 节：UUIDv7、`rxSeq`、`epoch` | Task 2、Task 8、Task 6 |
-| 4.1 节：首写前分级，`PUBACK` 按 `rxSeq` 有序 | Task 4、Task 8 |
-| 4.2 节第 1 条：入站校验与字节所有权 | Task 10 |
-| 4.2 节第 2 条：校时旁路 | Task 9、Task 10 |
-| 4.2 节第 3 至 5 条：稳定分区键、明确成功才确认、在途上限 | Task 5、Task 8 |
-| 5.1 节第 2 条：会话上下线事件写入 control Topic | Task 1、Task 5、Task 8 |
-| 6.1 节：EventLoop 独占写、Actor 串行、`epoch` 屏蔽旧回调 | Task 8、Task 10 |
-| 6.2 节：目录只在建连断连时写、节点级心跳、Redis 不可用时拒绝新建连 | Task 6、Task 7、Task 10、Task 11 |
-| 6.3 节第 4 条：先验签再抢占、同节点抢占、1.5 倍 Keep Alive 读空闲 | Task 8、Task 10 |
-| 6.3 节第 5 条：连接内会话、隐式订阅、`Session Present=0` | Task 10 |
-| 6.4 节第 5、6 条：ES256 本地验签、多版本公钥、拒收过期 JWT、吊销名单 | Task 3、Task 7、Task 10 |
-| 7.3 节：连接记录所需的会话事件字段与断开原因码 | Task 1、Task 8 |
-| 8 节门槛 2：依赖兼容 | Task 11、Task 12 |
+| 4 节：UUIDv7、`rxSeq`、`epoch` | Task 2、Task 8、Task 6 |
+| 5.1 节：首写前分级，`PUBACK` 按 `rxSeq` 有序 | Task 4、Task 8 |
+| 5.2 节第 1 条：入站校验与字节所有权 | Task 10 |
+| 5.2 节第 2 条：校时旁路 | Task 9、Task 10 |
+| 5.2 节第 3 至 5 条：稳定分区键、明确成功才确认、在途上限 | Task 5、Task 8 |
+| 6.1 节第 2 条：会话上下线事件写入 control Topic | Task 1、Task 5、Task 8 |
+| 7.1 节：EventLoop 独占写、Actor 串行、`epoch` 屏蔽旧回调 | Task 8、Task 10 |
+| 7.2 节：目录只在建连断连时写、节点级心跳、Redis 不可用时拒绝新建连 | Task 6、Task 7、Task 10、Task 11 |
+| 7.3 节第 4 条：先验签再抢占、同节点抢占、1.5 倍 Keep Alive 读空闲 | Task 8、Task 10 |
+| 7.3 节第 5 条：连接内会话、隐式订阅、`Session Present=0` | Task 10 |
+| 7.4 节第 5、6 条：ES256 本地验签、多版本公钥、拒收过期 JWT、吊销名单 | Task 3、Task 7、Task 10 |
+| 8.3 节：连接记录所需的会话事件字段与断开原因码 | Task 1、Task 8 |
+| 9 节门槛 2：依赖兼容 | Task 11、Task 12 |
