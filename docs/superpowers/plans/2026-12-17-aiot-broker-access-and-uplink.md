@@ -5477,14 +5477,20 @@ public final class IngressBudget {
     private final int qos0Rate;
     private final int qos0Burst;
 
+    /** 测试与装配默认：单连接 QoS 0 约 200 条/秒，突发容量 200。 */
     public static IngressBudget defaults(int maxCount) {
-        return defaults(maxCount, 200, 200);
         int quarter = Math.max(1, maxCount / 4);
         int mib = 1024 * 1024;
         return new IngressBudget(maxCount, Duration.ofSeconds(20),
             new Limits(quarter, mib / 2, 4096, 32 * mib),
             new Limits(Math.max(1, maxCount - 2 * quarter), 2 * mib, 8192, 96 * mib),
-            new Limits(quarter, mib, 2048, 32 * mib));
+            new Limits(quarter, mib, 2048, 32 * mib),
+            200, 200);
+    }
+
+    /** 未指定速率时沿用默认 200/200，便于原有测试只关心条数与字节额度。 */
+    public IngressBudget(int maxCount, Duration timeout, Limits control, Limits telemetry, Limits history) {
+        this(maxCount, timeout, control, telemetry, history, 200, 200);
     }
 
     public IngressBudget(int maxCount, Duration timeout, Limits control, Limits telemetry, Limits history, int qos0Rate, int qos0Burst) {
@@ -6150,7 +6156,7 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
 
 Run: `mvn -pl aiot-broker -am test -Dtest='ConnectionFlowTest,IngressBudgetTest,MqttBrokerTest' -Dsurefire.failIfNoSpecifiedTests=false`
 
-Expected: PASS，`Tests run: 28, Failures: 0, Errors: 0, Skipped: 0`。
+Expected: PASS，`Tests run: 30, Failures: 0, Errors: 0, Skipped: 0`。
 
 - [ ] **Step 5: 核对暂存范围并提交**
 
