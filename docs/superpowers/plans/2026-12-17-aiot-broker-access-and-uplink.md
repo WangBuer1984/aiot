@@ -6401,7 +6401,7 @@ class BrokerApplicationTest {
         return new BrokerProperties(
             nodeId, "127.0.0.1", 0, tlsEnabled, "", "",
             "redis://" + VALKEY.getHost() + ":" + VALKEY.getMappedPort(6379), Duration.ofSeconds(2),
-            KAFKA.getBootstrapServers(), 1000, 131072, 30, 300, 64,
+            KAFKA.getBootstrapServers(), 1000, 131072, 30, 300, 64, 200, 200,
             Duration.ofSeconds(5), Duration.ofSeconds(15), Duration.ofSeconds(2)
         );
     }
@@ -6604,7 +6604,7 @@ public class BrokerRuntime implements SmartLifecycle {
             .withLimits(properties.maxMqttFrameBytes(), properties.minKeepAliveSeconds(), properties.maxKeepAliveSeconds());
         server = new MqttBrokerServer(
             new ConnectionServices(nettyConfig, verifier, revocations, directory, actorSystem, Clock.systemUTC(),
-                IngressBudget.defaults(properties.maxInFlightPerSession())),
+                IngressBudget.defaults(properties.maxInFlightPerSession(), properties.qos0Rate(), properties.qos0Burst())),
             sslContext
         );
         mqttPort = server.start();
@@ -6741,6 +6741,8 @@ public record BrokerProperties(
     @DefaultValue("30") int minKeepAliveSeconds,
     @DefaultValue("300") int maxKeepAliveSeconds,
     @DefaultValue("64") int maxInFlightPerSession,
+    @DefaultValue("200") int qos0Rate,
+    @DefaultValue("200") int qos0Burst,
     @DefaultValue("5s") Duration heartbeatInterval,
     @DefaultValue("15s") Duration heartbeatTtl,
     @DefaultValue("2s") Duration syncInterval
@@ -6768,6 +6770,8 @@ aiot:
     tls-private-key: ${AIOT_BROKER_TLS_KEY:}
     redis-uri: ${AIOT_REDIS_URI:redis://127.0.0.1:6379}
     kafka-bootstrap-servers: ${AIOT_KAFKA_BOOTSTRAP:127.0.0.1:9092}
+    qos0-rate: 200
+    qos0-burst: 200
 ```
 
 创建 `aiot-broker/src/main/resources/logback-spring.xml`：
@@ -6867,6 +6871,7 @@ git commit -m "feat: 启动、停机与真实依赖联调"
 | `max-mqtt-frame-bytes` | | `131072` | MQTT 报文长度上限，超出即断开。 |
 | `min-keep-alive-seconds` / `max-keep-alive-seconds` | | `30` / `300` | Keep Alive 允许范围，范围外的 `CONNECT` 被拒绝。 |
 | `max-in-flight-per-session` | | `64` | 单连接等待 Kafka 确认的 QoS 1 条数上限，超出即断开。 |
+| `qos0-rate` / `qos0-burst` | | `200` / `200` | 单连接 QoS 0 的 token-bucket 速率与突发上限，超出直接丢弃并计数。 |
 | `heartbeat-interval` / `heartbeat-ttl` | | `5s` / `15s` | 节点心跳的刷新间隔与过期时间。 |
 | `sync-interval` | | `2s` | 从 Redis 同步 JWT 公钥与吊销名单的间隔，即吊销生效的最大延迟。 |
 
@@ -6990,6 +6995,6 @@ git commit -m "docs: 运行手册与阶段验收"
 ## 完成标准与交接
 
 - [ ] 以上各组测试及全量回归通过，保留 Java、依赖版本、测试摘要和未执行的环境项。故障注入时允许出现预期的失败日志，不允许提前确认或泄漏。
-- [ ] 按手册验证 TLS、拒连、目录清理和一条 QoS 1 完整链路。核对 P0 回执与普通上行的隔离、超时和事件补投。以合成数据进行跨连接 P2 拥塞与单连接 ACK 缺口两种测试。
+- [ ] 按手册验证 TLS、拒连、目录清理和一条 QoS 1 完整链路。核对 P0 回执与普通上行的隔离、超时，以及会话事件经 P0 写出、失败只记日志。以合成数据进行跨连接 P2 拥塞与单连接 ACK 缺口两种测试。
 - [ ] 在压测环境记录计划 1 的容量证据，评审不满足项；未通过前不能给出生产容量承诺。三节点 ISR 和跨节点恢复不是本计划单容器测试的结论。
 - [ ] 将契约版本、拒连语义、连接归属、投递边界和容量记录交给计划 2 与 3。计划 4 以这些接入记录验证版本重放和跨 Topic 乱序。
