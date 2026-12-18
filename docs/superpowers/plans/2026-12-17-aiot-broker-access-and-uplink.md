@@ -19,7 +19,8 @@
 - `epoch` 由 Redis 会话目录脚本原子分配，单设备严格递增；不得用 Broker 本机时间戳或随机数替代。所有跨异步边界的回调都要比对 `epoch`，不符即丢弃。
 - 上行分级在写入 Kafka 之前完成，只按授权 Topic 分流：`aiot.ingress.control.v1`、`aiot.ingress.telemetry.v1`、`aiot.ingress.history.v1`。Kafka Key 为规范化的「环境、租户、终端」。
 - 对 QoS 1，只有 Kafka 明确成功、前序无确认缺口、原连接代次仍有效时才发送 `PUBACK`。`send()` 返回、内存排队或 `ActorRef.tell()` 都不代表写入成功。
-- MQTT 四时间戳校时走 QoS 0，由 Broker 本地直回，不写 Kafka。
+- MQTT 四时间戳校时走 QoS 0，由 Broker 本地直回，不写 Kafka。校时报文是所有产品相同的定长帧，不随产品的载荷格式变化。
+- Broker 不解析业务载荷：T-Box 的厂商十六进制帧（原始字节或 HEX 文本）与其余终端的 Protobuf 报文都按不透明字节处理，原样写入 Kafka，格式差异由计划 4 的协议插件处理。
 - Netty EventLoop 与 Actor 内禁止阻塞：不做同步 Kafka、Redis 调用，不做业务解码，日志队列满时丢弃而不是阻塞。
 - 跨异步边界前把载荷复制为独占 `byte[]` 并释放引用计数对象。测试固定开启 `-Dio.netty.leakDetection.level=PARANOID`，输出中不得出现 `LEAK`。
 - 全局消息 ID 使用本地生成的 UUIDv7；`rxSeq` 只在单连接内有效，由 `SessionActor` 本地递增。
