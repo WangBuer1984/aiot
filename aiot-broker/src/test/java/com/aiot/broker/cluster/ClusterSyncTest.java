@@ -120,6 +120,19 @@ class ClusterSyncTest {
     }
 
     @Test
+    void revocationSnapshotSurvivesALostRevocationKey() throws Exception {
+        redis.zadd("aiot:jwt:revoked", NOW.plusSeconds(3600).toEpochMilli(), "e:tbox-disabled");
+        RevocationCache cache = new RevocationCache(connection.async(), Clock.fixed(NOW, ZoneOffset.UTC));
+        assertEquals(1, await(cache.refresh()));
+        assertTrue(cache.isRevoked("tbox-disabled", "any"));
+
+        // Redis 故障切换丢了吊销键：不能把内存快照清空，否则被吊销终端立刻能重连
+        redis.del("aiot:jwt:revoked");
+        assertEquals(1, await(cache.refresh()));
+        assertTrue(cache.isRevoked("tbox-disabled", "any"));
+    }
+
+    @Test
     void jwtKeyRefresherLoadsPublishedKeysAndKeepsThemWhenTheHashDisappears() throws Exception {
         KeyPair keyPair = newKeyPair();
         redis.hset("aiot:jwt:keys", "k1", EcKeys.toBase64(keyPair.getPublic()));

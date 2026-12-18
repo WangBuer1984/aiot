@@ -107,7 +107,13 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
             return this;
         }
         Delivery delivery = msg.delivery();
-        if (delivery.expired()) return closeAndStop(DisconnectReason.PERSIST_FAILED);
+        if (delivery.expired()) {
+            if (delivery.packetId() == null) {
+                outboundSink.complete(delivery, false);
+                return this;
+            }
+            return closeAndStop(DisconnectReason.PERSIST_FAILED);
+        }
         boolean qos1 = delivery.packetId() != null;
         long rxSeq;
         if (qos1) {
@@ -151,7 +157,13 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
 
     private Behavior<Command> onPersisted(Persisted msg) {
         if (!outboundSink.isOpen()) return this;
-        if (msg.delivery().expired()) return closeAndStop(DisconnectReason.PERSIST_FAILED);
+        if (msg.delivery().expired()) {
+            if (msg.rxSeq() <= 0) {
+                outboundSink.complete(msg.delivery(), false);
+                return this;
+            }
+            return closeAndStop(DisconnectReason.PERSIST_FAILED);
+        }
         if (msg.rxSeq() <= 0) {
             outboundSink.complete(msg.delivery(), msg.success());
         } else if (!msg.success()) {

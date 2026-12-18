@@ -13,8 +13,22 @@ public record SessionContext(
     String productId,
     String productRevision,
     String remoteAddress,
-    int keepAliveSeconds
+    int keepAliveSeconds,
+    String previousConnectionId
 ) {
+    public SessionContext(
+        SessionKey sessionKey,
+        long epoch,
+        UUID connectionId,
+        long registrationOrder,
+        String productId,
+        String productRevision,
+        String remoteAddress,
+        int keepAliveSeconds
+    ) {
+        this(sessionKey, epoch, connectionId, registrationOrder, productId, productRevision, remoteAddress, keepAliveSeconds, "");
+    }
+
     public String endpointId() {
         return sessionKey.clientId();
     }

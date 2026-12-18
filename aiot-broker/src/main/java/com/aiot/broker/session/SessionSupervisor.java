@@ -48,12 +48,15 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
     private Behavior<Command> onOpenSession(OpenSession msg) {
         SessionContext session = msg.session();
         SessionKey key = session.sessionKey();
+        // 连接可能在目录注册后、Actor 创建前就关闭；此时不能再生成会话，否则会留下没有 OFFLINE 的 ONLINE。
+        if (!msg.sink().isOpen()) {
+            services.unregister(session);
+            return this;
+        }
         ActiveSession existing = sessions.get(key);
         if (existing != null) {
             SessionContext current = existing.session();
-            // 目录可能重复给出相同 epoch。以发起注册时的本地序号破平局，不按回调到达顺序。
-            if (session.epoch() < current.epoch()
-                || (session.epoch() == current.epoch() && session.registrationOrder() <= current.registrationOrder())) {
+            if (!takesOver(session, current)) {
                 msg.sink().closeConnection(DisconnectReason.SUPERSEDED);
                 if (!session.connectionId().equals(current.connectionId())) {
                     services.unregister(session);
@@ -69,6 +72,24 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
         getContext().watchWith(ref, new SessionStopped(key, ref));
         sessions.put(key, new ActiveSession(session, ref, msg.sink()));
         return this;
+    }
+
+    /**
+     * 归属判定优先使用目录返回的接管关系：若 incoming 的 previousConnectionId 指向 current，
+     * 说明 incoming 已经从目录接管了 current，即使 epoch 因 Redis 回滚更低也以它为准。
+     * 两者都没有接管关系时，才退回 epoch 与本地注册序号。
+     */
+    private static boolean takesOver(SessionContext incoming, SessionContext current) {
+        if (!incoming.previousConnectionId().isEmpty()
+            && incoming.previousConnectionId().equals(current.connectionId().toString())) {
+            return true;
+        }
+        if (!current.previousConnectionId().isEmpty()
+            && current.previousConnectionId().equals(incoming.connectionId().toString())) {
+            return false;
+        }
+        return incoming.epoch() > current.epoch()
+            || (incoming.epoch() == current.epoch() && incoming.registrationOrder() > current.registrationOrder());
     }
 
     private Behavior<Command> onSessionStopped(SessionStopped msg) {

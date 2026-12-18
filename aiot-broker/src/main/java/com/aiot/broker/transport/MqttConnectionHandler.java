@@ -71,6 +71,7 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
     private SessionContext session;
     private TopicAcl acl;
     private UUID connectionId;
+    private long registrationOrder;
     private long queuedBytesBehindConnect;
     private DisconnectReason closeReason = DisconnectReason.CONNECTION_LOST;
     private ChannelFlow flow;
@@ -175,6 +176,8 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         this.sessionKey = new SessionKey(claims.scope(), clientId);
         this.acl = new TopicAcl(claims);
         this.connectionId = IdGenerator.nextUuidV7();
+        // 在跨到 Redis 之前取号：注册序号必须反映发起顺序，不能反映各 EventLoop 的回调到达顺序
+        this.registrationOrder = REGISTRATION_ORDERS.incrementAndGet();
         // 目录返回前不读取后续报文，避免终端紧跟 CONNECT 发出的 PUBLISH 在会话建立前到达
         ctx.channel().config().setAutoRead(false);
         try {
@@ -203,11 +206,12 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
             sessionKey,
             registration.epoch(),
             connectionId,
-            REGISTRATION_ORDERS.incrementAndGet(),
+            registrationOrder,
             claims.productId(),
             claims.productRevision(),
             formatRemoteAddress(ch.remoteAddress()),
-            keepAlive
+            keepAlive,
+            registration.previousConnectionId()
         );
         this.state = State.CONNECTED;
         this.flow = new ChannelFlow(ctx, services.budget(), () -> closeWith(ctx, DisconnectReason.PERSIST_FAILED));
@@ -219,7 +223,15 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
     }
 
     private void onSessionOpened(ChannelHandlerContext ctx) {
-        if (state != State.CONNECTED || !ctx.channel().isActive()) {
+        if (state != State.CONNECTED) {
+            return;
+        }
+        if (!ctx.channel().isActive()) {
+            // 连接在 Actor 启动前已关闭：显式停止会话，补出 OFFLINE 并注销目录
+            ActorRef<SessionActor.Command> opened = sink.actorOrNull();
+            if (opened != null) {
+                opened.tell(new SessionActor.DisconnectRequested(session, DisconnectReason.CONNECTION_LOST));
+            }
             return;
         }
         ctx.writeAndFlush(connAck(MqttConnectReturnCode.CONNECTION_ACCEPTED));
@@ -249,8 +261,11 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
             closeWith(ctx, DisconnectReason.NOT_AUTHORIZED);
             return;
         }
-        // 校时快路径：Broker 本地直回，不经过 Kafka 与 SessionActor
+        // 校时快路径：Broker 本地直回，不经过 Kafka 与 SessionActor；仍受 QoS 0 速率与可写状态约束
         if (qos == MqttQoS.AT_MOST_ONCE && MqttTimeSyncHandler.isTimeSyncTopic(topic)) {
+            if (flow == null || !ctx.channel().isWritable() || !flow.tryAcquireQos0()) {
+                return;
+            }
             MqttTimeSyncHandler.replyFastPath(ctx, topic, msg.payload());
             return;
         }
@@ -336,6 +351,8 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         if (evt instanceof IdleStateEvent) {
             // 握手超时或读空闲超过 1.5 倍 Keep Alive：直接关闭释放 fd，防止 CLOSE_WAIT 堆积
             closeWith(ctx, DisconnectReason.KEEPALIVE_TIMEOUT);
+        } else {
+            ctx.fireUserEventTriggered(evt);
         }
     }
 
@@ -356,6 +373,7 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
             }
         }
         state = State.REJECTED;
+        ctx.fireChannelInactive();
     }
 
     @Override

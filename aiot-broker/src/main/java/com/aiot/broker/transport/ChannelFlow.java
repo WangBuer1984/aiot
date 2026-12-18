@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit;
 final class ChannelFlow {
     private record Pending(IngressBudget.Window.Permit permit, ScheduledFuture<?> timer) {
         void release() {
-            timer.cancel(false);
+            if (timer != null) timer.cancel(false);
             permit.close();
         }
     }
@@ -69,7 +69,11 @@ final class ChannelFlow {
         if (permit == null) return null;
         Delivery delivery = new Delivery(++nextTicket, packetId, deadline);
         try {
-            pending.put(delivery, new Pending(permit, ctx.executor().schedule(fail, remaining, TimeUnit.NANOSECONDS)));
+            // QoS 0 不承诺送达：超时只丢弃并归还额度，不安排断连计时器，避免 Kafka 变慢时集体断开
+            ScheduledFuture<?> timer = packetId == null
+                ? ctx.executor().schedule(() -> complete(delivery, false), remaining, TimeUnit.NANOSECONDS)
+                : ctx.executor().schedule(fail, remaining, TimeUnit.NANOSECONDS);
+            pending.put(delivery, new Pending(permit, timer));
             return delivery;
         } catch (RuntimeException rejected) {
             permit.close();
@@ -105,6 +109,13 @@ final class ChannelFlow {
         }
     }
 
+    /** 校时等本地直回的 QoS 0 流量与业务 QoS 0 共用同一个单连接令牌桶。 */
+    boolean tryAcquireQos0() {
+        if (window.tryAcquireQoS0()) return true;
+        budget.dropQos0();
+        return false;
+    }
+
     void refreshReads() {
         if (!ctx.channel().isActive()) return;
         paused.removeIf(priority -> !window.localAtLeast(priority, 60));
@@ -119,8 +130,10 @@ final class ChannelFlow {
         if (resumeCheck == null) {
             resumeCheck = ctx.executor().scheduleWithFixedDelay(this::refreshReads, 50, 50, TimeUnit.MILLISECONDS);
         }
-        // 只有连接自身窗口到高水位才计时断开；节点级饱和时断开全部连接只会制造重连洪峰。
-        if (!paused.isEmpty()) {
+        // 只有连接自身窗口被 QoS 1 占满才计时断开；节点级饱和或仅 QoS 0 积压时断开连接没有意义，
+        // QoS 0 会由自己的超时计时器丢弃并归还额度。
+        boolean qos1Backlogged = pending.keySet().stream().anyMatch(delivery -> delivery.packetId() != null);
+        if (!paused.isEmpty() && qos1Backlogged) {
             if (pauseTimeout == null) {
                 pauseTimeout = ctx.executor().schedule(fail, budget.timeoutNanos(), TimeUnit.NANOSECONDS);
             }

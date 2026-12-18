@@ -25,6 +25,7 @@ class SessionSupervisorTest {
 
     private ManualIngress ingress;
     private RecordingEvents events;
+    private InMemoryDirectory directory;
     private ActorRef<SessionSupervisor.Command> supervisor;
 
     @AfterAll
@@ -36,8 +37,9 @@ class SessionSupervisorTest {
     void spawnSupervisor() {
         ingress = new ManualIngress();
         events = new RecordingEvents();
+        directory = new InMemoryDirectory();
         supervisor = testKit.spawn(SessionSupervisor.create(
-            new SessionServices(ingress, events, new InMemoryDirectory(), SessionTestKit.NODE, 16)
+            new SessionServices(ingress, events, directory, SessionTestKit.NODE, 16)
         ));
     }
 
@@ -118,6 +120,36 @@ class SessionSupervisorTest {
         supervisor.tell(new SessionSupervisor.OpenSession(old, stale));
         assertEquals(DisconnectReason.SUPERSEDED, stale.closes.poll(3, TimeUnit.SECONDS));
         assertTrue(current.closes.isEmpty());
+    }
+
+    @Test
+    void closedSinkNeverSpawnsASessionOrEmitsOnline() throws Exception {
+        RecordingSink closed = new RecordingSink();
+        closed.closeConnection(DisconnectReason.CONNECTION_LOST);
+        var session = SessionTestKit.context("tbox-01", 2L);
+
+        supervisor.tell(new SessionSupervisor.OpenSession(session, closed));
+
+        assertNull(closed.actor.getNow(null));
+        assertNull(events.events.poll(200, TimeUnit.MILLISECONDS));
+        assertTrue(directory.unregistered.contains("prod:tbox-01@2"));
+    }
+
+    @Test
+    void directoryOwnershipOverridesEpochWhenDecidingTakeover() throws Exception {
+        RecordingSink older = new RecordingSink();
+        RecordingSink newer = new RecordingSink();
+        var current = SessionTestKit.context("tbox-01", 9L);
+        supervisor.tell(new SessionSupervisor.OpenSession(current, older));
+        // 新连接已从目录接管 current：epoch 因回滚更低，但 previousConnectionId 指向 current
+        var takeover = new SessionContext(current.sessionKey(), 1L, java.util.UUID.randomUUID(),
+            current.registrationOrder() + 1, "tbox-m1", "tbox-m1-r3", "10.0.0.8:50123", 60,
+            current.connectionId().toString());
+
+        supervisor.tell(new SessionSupervisor.OpenSession(takeover, newer));
+
+        assertEquals(DisconnectReason.SUPERSEDED, older.closes.poll(3, TimeUnit.SECONDS));
+        assertTrue(newer.closes.isEmpty());
     }
 
     private SessionEvent takeEvent(SessionEventType type) throws InterruptedException {

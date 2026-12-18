@@ -166,6 +166,15 @@ class SessionActorTest {
     }
 
     @Test
+    void expiredQos0InMailboxIsDroppedNotClosed() throws Exception {
+        actor.tell(new SessionActor.InboundPublish(session, new SessionActor.Delivery(1, null, System.nanoTime() - 1),
+            IngressPriority.TELEMETRY, "aiot/v1/prod/tbox-01/up/telemetry", false, Instant.now(), new byte[1]));
+        assertNull(sink.closes.poll(300, TimeUnit.MILLISECONDS));
+        assertTrue(ingress.pending.isEmpty());
+        assertTrue(sink.pubAcks.isEmpty());
+    }
+
+    @Test
     void expiredInMailboxIsNeverSubmitted() throws Exception {
         actor.tell(new SessionActor.InboundPublish(session, new SessionActor.Delivery(1, 7, System.nanoTime() - 1),
             IngressPriority.CONTROL, "aiot/v1/prod/tbox-01/up/reply", false, Instant.now(), new byte[1]));

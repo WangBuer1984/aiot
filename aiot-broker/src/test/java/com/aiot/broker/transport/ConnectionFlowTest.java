@@ -10,6 +10,7 @@ import com.aiot.common.auth.DeviceJwtVerifier;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.mqtt.MqttConnAckMessage;
 import io.netty.handler.codec.mqtt.MqttPubAckMessage;
+import io.netty.handler.codec.mqtt.MqttPublishMessage;
 import io.netty.handler.timeout.IdleStateHandler;
 import org.apache.pekko.actor.testkit.typed.javadsl.ActorTestKit;
 import org.apache.pekko.actor.testkit.typed.javadsl.TestProbe;
@@ -230,6 +231,55 @@ class ConnectionFlowTest {
         } finally {
             newChannel.finishAndReleaseAll();
         }
+    }
+
+    @Test
+    void timeSyncRepliesShareTheQos0TokenBucket() throws Exception {
+        var rateBudget = new IngressBudget(16, Duration.ofSeconds(2),
+            new IngressBudget.Limits(8, 4096, 10, 8 * 1024),
+            new IngressBudget.Limits(8, 4096, 10, 8 * 1024),
+            new IngressBudget.Limits(8, 4096, 10, 8 * 1024),
+            1, 1);
+        var nodeChannel = new EmbeddedChannel();
+        var nodeServices = new ConnectionServices(BrokerNettyConfig.defaults("localhost", 0), verifier,
+            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(), rateBudget);
+        nodeChannel.pipeline().addLast("idleHandler", new IdleStateHandler(10, 0, 0));
+        nodeChannel.pipeline().addLast(new MqttConnectionHandler(nodeServices));
+        try {
+            nodeChannel.writeInbound(MqttTestClient.connect("box", token, 60));
+            nodeChannel.runPendingTasks();
+            var nodeSink = supervisor.expectMessageClass(SessionSupervisor.OpenSession.class).sink();
+            nodeSink.opened(actor.ref());
+            nodeChannel.runPendingTasks();
+            assertInstanceOf(MqttConnAckMessage.class, nodeChannel.readOutbound());
+
+            String timeTopic = "aiot/v1/prod/box/up/time";
+            nodeChannel.writeInbound(MqttTestClient.publish(timeTopic, AT_MOST_ONCE, 0, new byte[8]));
+            nodeChannel.runPendingTasks();
+            var reply = (MqttPublishMessage) nodeChannel.readOutbound();
+            assertNotNull(reply, "first time-sync request must be answered");
+            reply.release();
+
+            nodeChannel.writeInbound(MqttTestClient.publish(timeTopic, AT_MOST_ONCE, 0, new byte[8]));
+            nodeChannel.runPendingTasks();
+            assertNull(nodeChannel.readOutbound(), "second request exceeds the QoS 0 token bucket");
+            assertEquals(1, rateBudget.droppedQos0());
+        } finally {
+            nodeChannel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void qos0StallDropsInsteadOfClosingTheConnection() throws Exception {
+        connect();
+        channel.writeInbound(MqttTestClient.publish(TOPIC, AT_MOST_ONCE, 0, new byte[1]));
+        channel.runPendingTasks();
+
+        channel.advanceTimeBy(3, TimeUnit.SECONDS);
+        channel.runScheduledPendingTasks();
+
+        assertTrue(channel.isActive(), "a stalled QoS 0 write must not close the connection");
+        assertEquals(1, budget.droppedQos0());
     }
 
     @Test
