@@ -5558,7 +5558,7 @@ public final class IngressBudget {
             return false;
         }
 
-        private double qos0Tokens = 0;
+        private double qos0Tokens = qos0Burst;
         private long qos0LastRefill = System.nanoTime();
 
         final class Permit implements AutoCloseable {
@@ -6971,7 +6971,7 @@ redis-cli HGETALL aiot:session:prod:tbox-017
 
 Run: `mvn test`
 
-Expected: PASS，公共模块 12 个、契约模块 1 个、Broker 模块 85 个；无失败、跳过或 `LEAK:`，构建结果 `BUILD SUCCESS`。
+Expected: PASS，公共模块 12 个、契约模块 1 个、Broker 模块 87 个；无失败、跳过或 `LEAK:`，构建结果 `BUILD SUCCESS`。
 
 - [ ] **Step 3: 核对暂存范围并提交**
 
