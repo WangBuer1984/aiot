@@ -16,7 +16,7 @@
 - 每次连接生成新的 UUIDv7 `connectionId`。`epoch` 只在连续目录中递增；不得凭它单独判定归属。过期注销、迟到网络回调和旧 Actor 退出不得操作新连接。
 - Netty 复制前及 Kafka 提交时均限制条数和字节；网络线程和 Actor 不同步等待外部服务。按授权 Topic 的类型段分类，`reply` 为 P0、`history` 为 P2，其余普通上行为 P1。QoS 0 校时在 Broker 直接回复。
 - Kafka Key 固定 `scope:endpointId`，上行值保持原始字节。只有 Kafka 明确成功且同一连接前序无缺口时才回 `PUBACK`；不承诺不同 Topic 的消费顺序。Kafka 失败不能降级为内存确认。
-- 上下线事件经 P0 通道直接写入 Kafka，Broker 内不重试，消费端按 `eventId` 去重；写入失败只记指标与日志，由节点心跳过期补发离线、重连产生新的上线。节点级水位到高水位只暂停读取，不因暂停本身关闭连接。测试启用 Netty `PARANOID` 泄漏检测。
+- 上下线事件经 P0 通道直接写入 Kafka，Broker 内不重试，消费端按 `eventId` 去重；写入失败只记指标与日志，由节点心跳过期补发离线、重连产生新的上线。节点级水位到高水位只暂停读取，不因暂停本身关闭连接。QoS 0 有单连接速率限制，超限时丢弃并计数。测试启用 Netty `PARANOID` 泄漏检测。
 - 计划 2 负责跨节点抢占、下行、目录切换后的集群对账、节点级就绪与限速排空；计划 3 签发真实入口票据；计划 4 发布产品模板、执行演示解码并补齐节点失效历史。本计划用配置的节点级帧长与 Keep Alive、合成 JWT 和固定 Topic 模板联调。
 
 ## 阅读与验收路径
@@ -4496,6 +4496,40 @@ class ConnectionFlowTest {
     }
 
     @Test
+    void qos0RateLimitDropsExcessBeforeTouchingSharedBudget() {
+        connect();
+        var rateBudget = new IngressBudget(16, Duration.ofSeconds(2),
+            new IngressBudget.Limits(8, 4096, 10, 8 * 1024),
+            new IngressBudget.Limits(8, 4096, 10, 8 * 1024),
+            new IngressBudget.Limits(8, 4096, 10, 8 * 1024),
+            2, 2);
+        // 替换 budget 以便精确控制；重新建连
+        var newChannel = new EmbeddedChannel();
+        var newServices = new ConnectionServices(BrokerNettyConfig.defaults("localhost", 0), verifier,
+            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(), rateBudget);
+        newChannel.pipeline().addLast("idleHandler", new IdleStateHandler(10, 0, 0));
+        newChannel.pipeline().addLast(new MqttConnectionHandler(newServices));
+        try {
+            newChannel.writeInbound(MqttTestClient.connect("box", token, 60));
+            newChannel.runPendingTasks();
+            var newSink = supervisor.expectMessageClass(SessionSupervisor.OpenSession.class).sink();
+            newSink.opened(actor.ref());
+            newChannel.runPendingTasks();
+            assertInstanceOf(MqttConnAckMessage.class, newChannel.readOutbound());
+
+            for (int i = 0; i < 3; i++) {
+                newChannel.writeInbound(MqttTestClient.publish(TOPIC, AT_MOST_ONCE, 0, new byte[1]));
+                newChannel.runPendingTasks();
+            }
+            // 前两 token 已发放，第三条超出 rate/burst 被丢弃
+            assertEquals(1, rateBudget.droppedQos0());
+            assertTrue(newChannel.isActive());
+        } finally {
+            newChannel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
     void rejectsExcessPipelinedBytesAndCompensatesLateRegistration() {
         directory.gate = new CompletableFuture<>();
         channel.writeInbound(MqttTestClient.connect("box", token, 60));
@@ -4560,6 +4594,20 @@ class IngressBudgetTest {
         assertNotNull(first.tryAcquire(CONTROL, 80));
         full.close();
         assertNotNull(second.tryAcquire(HISTORY, 60));
+    }
+
+    @Test
+    void qos0TokenBucketLimitsBurstyQosZero() {
+        var rateLimited = new IngressBudget(6, Duration.ofSeconds(1),
+            new IngressBudget.Limits(2, 80, 3, 100),
+            new IngressBudget.Limits(2, 80, 3, 100),
+            new IngressBudget.Limits(2, 80, 3, 100),
+            2, 2);
+        var window = rateLimited.window();
+        assertTrue(window.tryAcquireQoS0());
+        assertTrue(window.tryAcquireQoS0());
+        assertFalse(window.tryAcquireQoS0());
+        assertEquals(0, rateLimited.droppedQos0());
     }
 }
 ```
@@ -4716,7 +4764,7 @@ class MqttBrokerTest {
                     .cleanSession(will);
                 if (will) connect.willFlag(true).willTopic(TELEMETRY_TOPIC).willMessage("lost");
                 client.send(connect.build());
-                assertNotEquals(MqttConnectReturnCode.CONNECTION_ACCEPTED,
+                assertEquals(MqttConnectReturnCode.CONNECTION_REFUSED_IDENTIFIER_REJECTED,
                     client.expect(MqttConnAckMessage.class).variableHeader().connectReturnCode());
                 assertTrue(client.awaitClosedByServer());
             }
@@ -5250,6 +5298,10 @@ final class ChannelFlow {
 
     Delivery admit(IngressPriority priority, int bytes, Integer packetId, long receivedNanos) {
         long deadline = receivedNanos + budget.timeoutNanos();
+        if (packetId == null && !window.tryAcquireQoS0()) {
+            budget.dropQos0();
+            return null;
+        }
         long remaining = deadline - System.nanoTime();
         var permit = remaining > 0 ? window.tryAcquire(priority, bytes) : null;
         if (permit == null) {
@@ -5422,8 +5474,11 @@ public final class IngressBudget {
     private final int maxCount;
     private final long timeoutNanos;
     private final LongAdder dropped = new LongAdder();
+    private final int qos0Rate;
+    private final int qos0Burst;
 
     public static IngressBudget defaults(int maxCount) {
+        return defaults(maxCount, 200, 200);
         int quarter = Math.max(1, maxCount / 4);
         int mib = 1024 * 1024;
         return new IngressBudget(maxCount, Duration.ofSeconds(20),
@@ -5432,12 +5487,17 @@ public final class IngressBudget {
             new Limits(quarter, mib, 2048, 32 * mib));
     }
 
-    public IngressBudget(int maxCount, Duration timeout, Limits control, Limits telemetry, Limits history) {
+    public IngressBudget(int maxCount, Duration timeout, Limits control, Limits telemetry, Limits history, int qos0Rate, int qos0Burst) {
         if (maxCount <= 0 || timeout.isNegative() || timeout.isZero()) {
             throw new IllegalArgumentException("window and timeout must be positive");
         }
+        if (qos0Rate <= 0 || qos0Burst <= 0) {
+            throw new IllegalArgumentException("QoS 0 rate and burst must be positive");
+        }
         this.maxCount = maxCount;
         timeoutNanos = timeout.toNanos();
+        this.qos0Rate = qos0Rate;
+        this.qos0Burst = qos0Burst;
         lanes.put(IngressPriority.CONTROL, new Lane(control));
         lanes.put(IngressPriority.TELEMETRY, new Lane(telemetry));
         lanes.put(IngressPriority.HISTORY, new Lane(history));
@@ -5483,6 +5543,23 @@ public final class IngressBudget {
             return node.count * 100L >= (long) lane.limits.nodeCount * percent
                 || node.bytes * 100L >= (long) lane.limits.nodeBytes * percent;
         }
+
+        /** 单连接 QoS 0 token-bucket 速率限制。返回 true 时消耗 1 个 token，返回 false 时丢弃本条。 */
+        boolean tryAcquireQoS0() {
+            long now = System.nanoTime();
+            long elapsed = now - qos0LastRefill;
+            double added = (double) elapsed * qos0Rate / 1_000_000_000L;
+            qos0Tokens = Math.min(qos0Burst, qos0Tokens + added);
+            qos0LastRefill = now;
+            if (qos0Tokens >= 1.0) {
+                qos0Tokens -= 1.0;
+                return true;
+            }
+            return false;
+        }
+
+        private double qos0Tokens = 0;
+        private long qos0LastRefill = System.nanoTime();
 
         final class Permit implements AutoCloseable {
             private final int i;
@@ -5770,9 +5847,10 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
                 : MqttConnectReturnCode.CONNECTION_REFUSED_UNACCEPTABLE_PROTOCOL_VERSION);
             return;
         }
-        // 首版只接受 Clean Session=1，并拒绝遗嘱；持久会话与遗嘱语义不在接入子集内
+        // 首版只接受 Clean Session=1，并拒绝遗嘱；持久会话与遗嘱语义不在接入子集内。
+        // MQTT 3.1.1 没有"特性不支持"返回码，借用 0x02 标识符被拒来区分于协议版本错误。
         if (!msg.variableHeader().isCleanSession() || msg.variableHeader().isWillFlag()) {
-            reject(ctx, MqttConnectReturnCode.CONNECTION_REFUSED_UNACCEPTABLE_PROTOCOL_VERSION);
+            reject(ctx, MqttConnectReturnCode.CONNECTION_REFUSED_IDENTIFIER_REJECTED);
             return;
         }
         String clientId = msg.payload().clientIdentifier();
@@ -6834,7 +6912,7 @@ redis-cli ZREMRANGEBYSCORE aiot:jwt:revoked -inf "$(date +%s%3N)"
 
 | `CONNACK` 返回码 | 触发条件 | 终端应对 |
 | --- | --- | --- |
-| `0x02` 标识符被拒 | Client ID 为空，或 Keep Alive 超出允许范围 | 修正参数 |
+| `0x02` 标识符被拒 | Client ID 为空，或 Keep Alive 超出允许范围，或请求了受控子集不支持的特性（遗嘱、持久会话） | 修正参数 |
 | `0x03` 服务不可用 | 会话目录（Redis）不可用或超时 | 退避后重连 |
 | `0x04` 用户名或密码错误 | 未携带 JWT、JWT 无法解析、算法或签名不对、已过期 | 重新向 Bootstrap 换票 |
 | `0x05` 未授权 | 凭据已吊销，或 Client ID 与 JWT 的 `sub` 不一致 | 重新向 Bootstrap 换票 |
