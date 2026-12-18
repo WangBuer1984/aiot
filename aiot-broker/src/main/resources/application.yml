@@ -1,0 +1,20 @@
+# aiot-broker/src/main/resources/application.yml
+spring:
+  application:
+    name: aiot-broker
+  main:
+    banner-mode: off
+
+aiot:
+  broker:
+    # 留空时取主机名（K8s 下即 Pod 名）
+    node-id: ${AIOT_BROKER_NODE_ID:}
+    mqtt-host: 0.0.0.0
+    mqtt-port: 8883
+    tls-enabled: true
+    tls-certificate: ${AIOT_BROKER_TLS_CERT:}
+    tls-private-key: ${AIOT_BROKER_TLS_KEY:}
+    redis-uri: ${AIOT_REDIS_URI:redis://127.0.0.1:6379}
+    kafka-bootstrap-servers: ${AIOT_KAFKA_BOOTSTRAP:127.0.0.1:9092}
+    qos0-rate: 200
+    qos0-burst: 200
