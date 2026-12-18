@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 交付一个可独立验证的接入节点：终端用设备 JWT 建连，原帧按级别有界写入 Kafka，QoS 1 按序确认，会话事件可补发。
+**Goal:** 交付一个可独立验证的接入节点：终端用设备 JWT 建连，原帧按级别有界写入 Kafka，QoS 1 按序确认，上下线事件经控制通道写入 Kafka。
 
-**Architecture:** 先完成[路线图的计划 0](2026-12-17-aiot-implementation-roadmap.md)评审，再把[架构 V1.4](../specs/2026-12-17-aiot-architecture-design.md)第 4.4 节的契约落到 `aiot-common` 和 `aiot-contract`。Netty 管连接，Pekko Typed 的会话 Actor 管确认窗口，三条 Kafka 发送通道隔离控制、实时和补传。Redis/Valkey 保存归属、心跳和可恢复的会话事件；Broker 不连接 PostgreSQL。
+**Architecture:** 先完成[路线图的计划 0](2026-12-17-aiot-implementation-roadmap.md)评审，再把[架构 V1.4](../specs/2026-12-17-aiot-architecture-design.md)第 4.4 节的契约落到 `aiot-common` 和 `aiot-contract`。Netty 管连接，Pekko Typed 的会话 Actor 管确认窗口，三条 Kafka 发送通道隔离控制、实时和补传。Redis/Valkey 保存归属、心跳、吊销名单和公钥；Broker 不连接 PostgreSQL。
 
 **Tech Stack:** Java 25 LTS、Maven 3.9+、Spring Boot 4.0.10、Netty 4.2.22.Final、Pekko Typed 2.0.0、Kafka 客户端 4.4.0、Lettuce、Protobuf、JUnit 和 Testcontainers。完整版本及插件在 Task 1。
 
@@ -16,7 +16,7 @@
 - 每次连接生成新的 UUIDv7 `connectionId`。`epoch` 只在连续目录中递增；不得凭它单独判定归属。过期注销、迟到网络回调和旧 Actor 退出不得操作新连接。
 - Netty 复制前及 Kafka 提交时均限制条数和字节；网络线程和 Actor 不同步等待外部服务。按授权 Topic 的类型段分类，`reply` 为 P0、`history` 为 P2，其余普通上行为 P1。QoS 0 校时在 Broker 直接回复。
 - Kafka Key 固定 `scope:endpointId`，上行值保持原始字节。只有 Kafka 明确成功且同一连接前序无缺口时才回 `PUBACK`；不承诺不同 Topic 的消费顺序。Kafka 失败不能降级为内存确认。
-- 上下线事件先登记、后投递，按 `eventId` 幂等处理重复；Redis 本身丢写或不可用时可能留下历史缺口。原始遥测不经过该待发区。测试启用 Netty `PARANOID` 泄漏检测。
+- 上下线事件经 P0 通道直接写入 Kafka，Broker 内不重试，消费端按 `eventId` 去重；写入失败只记指标与日志，由节点心跳过期补发离线、重连产生新的上线。节点级水位到高水位只暂停读取，不因暂停本身关闭连接。测试启用 Netty `PARANOID` 泄漏检测。
 - 计划 2 负责跨节点抢占、下行、目录切换后的集群对账、节点级就绪与限速排空；计划 3 签发真实入口票据；计划 4 发布产品模板、执行演示解码并补齐节点失效历史。本计划用配置的节点级帧长与 Keep Alive、合成 JWT 和固定 Topic 模板联调。
 
 ## 阅读与验收路径
@@ -32,12 +32,11 @@
 | 5 | 三个有界 Kafka 发送通道 | 4.4、5.1、5.2 |
 | 6 | 连接归属、条件注销与未知写补偿 | 4.3、7.2 |
 | 7 | 节点心跳、吊销名单与公钥轮换 | 7.2、7.4 |
-| 8 | 上下线事件待发与重放 | 5.1、8.3 |
-| 9 | 会话生命周期、抢占和确认 | 5.1、5.2、7.1～7.3 |
-| 10 | Topic 授权与 MQTT 校时 | 4.1、5.2 |
-| 11 | Netty 接入、复制前准入与背压 | 5.1、5.2、7.1、7.3、7.4 |
-| 12 | 启动、停机与真实依赖联调 | 3.4、4.4、7.2、8.3 |
-| 13 | 运行手册与阶段验收 | 9 |
+| 8 | 会话生命周期、抢占和确认 | 5.1、5.2、7.1～7.3 |
+| 9 | Topic 授权与 MQTT 校时 | 4.1、5.2 |
+| 10 | Netty 接入、复制前准入与背压 | 5.1、5.2、7.1、7.3、7.4 |
+| 11 | 启动、停机与真实依赖联调 | 3.4、4.4、7.2、8.3 |
+| 12 | 运行手册与阶段验收 | 9 |
 
 ## 文件清单
 
@@ -82,37 +81,35 @@
 07  aiot-broker/src/main/java/com/aiot/broker/cluster/RevocationCache.java
 07  aiot-broker/src/main/java/com/aiot/broker/cluster/RevocationCheck.java
 07  aiot-broker/src/test/java/com/aiot/broker/cluster/ClusterSyncTest.java
-08  aiot-broker/src/main/java/com/aiot/broker/outbox/RedisSessionOutbox.java
-08  aiot-broker/src/test/java/com/aiot/broker/outbox/RedisSessionOutboxTest.java
-09  aiot-broker/src/main/java/com/aiot/broker/session/SessionActor.java
-09  aiot-broker/src/main/java/com/aiot/broker/session/SessionContext.java
-09  aiot-broker/src/main/java/com/aiot/broker/session/SessionServices.java
-09  aiot-broker/src/main/java/com/aiot/broker/session/SessionSupervisor.java
-09  aiot-broker/src/main/resources/application.conf
-09  aiot-broker/src/test/java/com/aiot/broker/session/SessionActorTest.java
-09  aiot-broker/src/test/java/com/aiot/broker/session/SessionSupervisorTest.java
-09  aiot-broker/src/test/java/com/aiot/broker/session/SessionTestKit.java
-10  aiot-broker/src/main/java/com/aiot/broker/transport/MqttTimeSyncHandler.java
-10  aiot-broker/src/main/java/com/aiot/broker/transport/TopicAcl.java
-10  aiot-broker/src/test/java/com/aiot/broker/transport/MqttTimeSyncHandlerTest.java
-10  aiot-broker/src/test/java/com/aiot/broker/transport/TopicAclTest.java
-11  aiot-broker/src/main/java/com/aiot/broker/config/BrokerNettyConfig.java
-11  aiot-broker/src/main/java/com/aiot/broker/transport/ChannelFlow.java
-11  aiot-broker/src/main/java/com/aiot/broker/transport/ConnectionServices.java
-11  aiot-broker/src/main/java/com/aiot/broker/transport/IngressBudget.java
-11  aiot-broker/src/main/java/com/aiot/broker/transport/MqttBrokerServer.java
-11  aiot-broker/src/main/java/com/aiot/broker/transport/MqttConnectionHandler.java
-11  aiot-broker/src/test/java/com/aiot/broker/transport/ConnectionFlowTest.java
-11  aiot-broker/src/test/java/com/aiot/broker/transport/IngressBudgetTest.java
-11  aiot-broker/src/test/java/com/aiot/broker/transport/MqttBrokerTest.java
-11  aiot-broker/src/test/java/com/aiot/broker/transport/MqttTestClient.java
-12  aiot-broker/src/main/java/com/aiot/broker/BrokerApplication.java
-12  aiot-broker/src/main/java/com/aiot/broker/BrokerRuntime.java
-12  aiot-broker/src/main/java/com/aiot/broker/config/BrokerProperties.java
-12  aiot-broker/src/main/resources/application.yml
-12  aiot-broker/src/main/resources/logback-spring.xml
-12  aiot-broker/src/test/java/com/aiot/broker/BrokerApplicationTest.java
-13  docs/ops/broker-runbook.md
+08  aiot-broker/src/main/java/com/aiot/broker/session/SessionActor.java
+08  aiot-broker/src/main/java/com/aiot/broker/session/SessionContext.java
+08  aiot-broker/src/main/java/com/aiot/broker/session/SessionServices.java
+08  aiot-broker/src/main/java/com/aiot/broker/session/SessionSupervisor.java
+08  aiot-broker/src/main/resources/application.conf
+08  aiot-broker/src/test/java/com/aiot/broker/session/SessionActorTest.java
+08  aiot-broker/src/test/java/com/aiot/broker/session/SessionSupervisorTest.java
+08  aiot-broker/src/test/java/com/aiot/broker/session/SessionTestKit.java
+09  aiot-broker/src/main/java/com/aiot/broker/transport/MqttTimeSyncHandler.java
+09  aiot-broker/src/main/java/com/aiot/broker/transport/TopicAcl.java
+09  aiot-broker/src/test/java/com/aiot/broker/transport/MqttTimeSyncHandlerTest.java
+09  aiot-broker/src/test/java/com/aiot/broker/transport/TopicAclTest.java
+10  aiot-broker/src/main/java/com/aiot/broker/config/BrokerNettyConfig.java
+10  aiot-broker/src/main/java/com/aiot/broker/transport/ChannelFlow.java
+10  aiot-broker/src/main/java/com/aiot/broker/transport/ConnectionServices.java
+10  aiot-broker/src/main/java/com/aiot/broker/transport/IngressBudget.java
+10  aiot-broker/src/main/java/com/aiot/broker/transport/MqttBrokerServer.java
+10  aiot-broker/src/main/java/com/aiot/broker/transport/MqttConnectionHandler.java
+10  aiot-broker/src/test/java/com/aiot/broker/transport/ConnectionFlowTest.java
+10  aiot-broker/src/test/java/com/aiot/broker/transport/IngressBudgetTest.java
+10  aiot-broker/src/test/java/com/aiot/broker/transport/MqttBrokerTest.java
+10  aiot-broker/src/test/java/com/aiot/broker/transport/MqttTestClient.java
+11  aiot-broker/src/main/java/com/aiot/broker/BrokerApplication.java
+11  aiot-broker/src/main/java/com/aiot/broker/BrokerRuntime.java
+11  aiot-broker/src/main/java/com/aiot/broker/config/BrokerProperties.java
+11  aiot-broker/src/main/resources/application.yml
+11  aiot-broker/src/main/resources/logback-spring.xml
+11  aiot-broker/src/test/java/com/aiot/broker/BrokerApplicationTest.java
+12  docs/ops/broker-runbook.md
 ```
 
 ---
@@ -132,7 +129,7 @@
 - Consumes: 计划 0 通过的字段表及 Java 25 工具链。
 - Produces: 三个 Maven 模块；生成 `SessionEvent`、`SessionEventType`、`DisconnectReason`。保留字段号 4，`connection_id` 用字段号 14。
 
-先锁定字段号、枚举值和编解码往返。根 POM 管版本，Broker 入口到 Task 12 才创建，此处不要打包。
+先锁定字段号、枚举值和编解码往返。根 POM 管版本，Broker 入口到 Task 11 才创建，此处不要打包。
 
 - [ ] **Step 1: 建立 Maven 模块与版本矩阵**
 
@@ -1990,7 +1987,7 @@ public final class KafkaIngressPublisher implements IngressPublisher, SessionEve
         return lanes.get(event.priority()).submit(record, event.deadlineNanos());
     }
 
-    /** 每次补偿也须竞争 P0 额度；失败由待发区保留原 eventId 退避重试。 */
+    /** 会话事件与回执共用 P0 额度；写入失败只回报错误，由调用方记录，不在 Broker 内重试。 */
     @Override
     public CompletableFuture<Void> publish(SessionEvent event) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
@@ -3096,495 +3093,7 @@ git commit -m "feat: 节点心跳、吊销名单与公钥轮换"
 
 ---
 
-### Task 8: 上下线事件待发与重放
-
-**Files:**
-- Create: `aiot-broker/src/main/java/com/aiot/broker/outbox/RedisSessionOutbox.java`
-- Test: `aiot-broker/src/test/java/com/aiot/broker/outbox/RedisSessionOutboxTest.java`
-
-**Interfaces:**
-- Consumes: Task 1 的 `SessionEvent`、Task 5 的 `SessionEventPublisher` 及异步 Redis 客户端。
-- Produces: `RedisSessionOutbox(redis, target, capacity)`、`accepting()`、`publish(SessionEvent)`、`drain()`。
-
-只把会话元数据放入 Redis；Kafka 超时或节点退出后保留待发项。测试坚持同一事件重放使用相同的 `eventId`，不能用新 UUID 掩盖重复。
-
-- [ ] **Step 1: 先创建测试与所需夹具**
-
-创建 `aiot-broker/src/test/java/com/aiot/broker/outbox/RedisSessionOutboxTest.java`：
-
-```java
-package com.aiot.broker.outbox;
-
-import com.aiot.contract.v1.SessionEvent;
-import com.aiot.contract.v1.SessionEventType;
-import com.google.protobuf.ByteString;
-import io.lettuce.core.RedisClient;
-import io.lettuce.core.api.StatefulRedisConnection;
-import io.lettuce.core.api.sync.RedisCommands;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
-
-import java.nio.ByteBuffer;
-import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-
-import static com.aiot.contract.v1.SessionEventType.OFFLINE;
-import static com.aiot.contract.v1.SessionEventType.ONLINE;
-import static java.util.concurrent.CompletableFuture.completedFuture;
-import static org.junit.jupiter.api.Assertions.*;
-
-@Testcontainers
-class RedisSessionOutboxTest {
-
-    @Container
-    static final GenericContainer<?> VALKEY = new GenericContainer<>("valkey/valkey:8-alpine").withExposedPorts(6379);
-    private static final String DUE = "aiot:{session-outbox}:due";
-    private static RedisClient client;
-    private static StatefulRedisConnection<String, String> connection;
-    private static RedisCommands<String, String> redis;
-
-    @BeforeAll
-    static void connect() {
-        client = RedisClient.create("redis://" + VALKEY.getHost() + ":" + VALKEY.getMappedPort(6379));
-        connection = client.connect();
-        redis = connection.sync();
-    }
-
-    @BeforeEach
-    void reset() {
-        redis.flushdb();
-    }
-
-    @AfterAll
-    static void close() {
-        connection.close();
-        client.shutdown();
-    }
-
-    @Test
-    void registersBeforeSendingAndDrainWaitsForOutstandingAcknowledgements() throws Exception {
-        var ack = new CompletableFuture<Void>();
-        var started = new CompletableFuture<Long>();
-        List<SessionEvent> sent = new CopyOnWriteArrayList<>();
-        var outbox = new RedisSessionOutbox(connection.async(), event -> {
-            sent.add(event);
-            started.complete(redis.zcard(DUE));
-            return ack;
-        }, 4);
-        var online = event(1, ONLINE);
-        var offline = event(2, OFFLINE);
-        var first = outbox.publish(online);
-        var last = outbox.publish(offline);
-        var draining = outbox.drain();
-        await(first);
-        await(last);
-        assertTrue(await(started) >= 1);
-        assertEquals(2, redis.zcard(DUE));
-        assertFalse(draining.toCompletableFuture().isDone());
-        ack.complete(null);
-        await(draining);
-        assertEquals(List.of(online, offline), sent);
-        assertEquals(0, redis.dbsize());
-    }
-
-    @Test
-    void blockedTargetSubmissionDoesNotStallOtherEndpoints() throws Exception {
-        var release = new CountDownLatch(1);
-        var blocked = new CompletableFuture<Void>();
-        var unrelated = new CompletableFuture<Void>();
-        var outbox = new RedisSessionOutbox(connection.async(), event -> {
-            if (event.getEndpointId().equals("sensor")) {
-                blocked.complete(null);
-                try {
-                    release.await(10, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return CompletableFuture.failedFuture(e);
-                }
-            } else {
-                unrelated.complete(null);
-            }
-            return completedFuture(null);
-        }, 4);
-        try {
-            await(outbox.publish(event(1, ONLINE)));
-            await(blocked);
-            await(outbox.publish(event(2, ONLINE).toBuilder().setEndpointId("other").build()));
-            await(unrelated);
-        } finally {
-            release.countDown();
-            await(outbox.drain());
-        }
-        assertEquals(0, redis.dbsize());
-    }
-
-    @Test
-    void retainsOriginalEventAndBacksOffAfterFailure() throws Exception {
-        List<SessionEvent> sent = new CopyOnWriteArrayList<>();
-        var outbox = new RedisSessionOutbox(connection.async(), event -> {
-            sent.add(event);
-            return sent.size() == 1 ? CompletableFuture.failedFuture(new IllegalStateException("unavailable"))
-                    : completedFuture(null);
-        }, 4);
-        var online = event(1, ONLINE);
-        await(outbox.publish(online));
-        await(outbox.drain());
-        assertEquals(List.of(online), sent);
-        assertEquals(1, redis.zcard(DUE));
-        String id = redis.zrange(DUE, 0, 0).getFirst();
-        assertEquals("1", redis.hget("aiot:{session-outbox}:failures", id));
-        assertTrue(redis.zscore(DUE, id) - redis.zscore("aiot:{session-outbox}:created", id) >= 1000);
-        await(outbox.publish(online));
-        await(outbox.drain());
-        assertEquals(List.of(online), sent);
-        // 用服务端的到期分数推进重试，不在测试中等待真实退避。
-        expireOnlyLease();
-        await(outbox.drain());
-        assertEquals(List.of(online, online), sent);
-        assertEquals(0, redis.dbsize());
-    }
-
-    @Test
-    void anotherBrokerTakesExpiredLeaseAndIgnoresLateAckFromPreviousOwner() throws Exception {
-        var oldAck = new CompletableFuture<Void>();
-        var previous = new RedisSessionOutbox(connection.async(), event -> oldAck, 4);
-        var online = event(1, ONLINE);
-        await(previous.publish(online));
-        try (var other = client.connect()) {
-            var newAck = new CompletableFuture<Void>();
-            var replay = new CompletableFuture<SessionEvent>();
-            var replacement = new RedisSessionOutbox(other.async(), event -> {
-                replay.complete(event);
-                return newAck;
-            }, 4);
-            await(replacement.drain());
-            assertFalse(replay.isDone());
-            expireOnlyLease();
-            var draining = replacement.drain();
-            assertEquals(online, await(replay));
-            oldAck.complete(null);
-            await(previous.drain());
-            assertEquals(1, redis.zcard(DUE));
-            newAck.complete(null);
-            await(draining);
-            assertEquals(0, redis.dbsize());
-        }
-    }
-
-    @Test
-    void duplicateRegistrationDoesNotConsumeClosingSpaceOrBypassCapacity() throws Exception {
-        var ack = new CompletableFuture<Void>();
-        List<SessionEvent> sent = new CopyOnWriteArrayList<>();
-        var outbox = new RedisSessionOutbox(connection.async(), event -> {
-            sent.add(event);
-            return ack;
-        }, 4);
-        assertTrue(await(outbox.accepting()));
-        await(outbox.publish(event(1, ONLINE)));
-        await(outbox.publish(event(2, ONLINE)));
-        assertFalse(await(outbox.accepting()));
-        assertThrows(ExecutionException.class, () -> await(outbox.publish(event(3, ONLINE))));
-        await(outbox.publish(event(4, OFFLINE)));
-        await(outbox.publish(event(5, OFFLINE)));
-        await(outbox.publish(event(1, ONLINE)));
-        assertThrows(ExecutionException.class, () -> await(outbox.publish(event(6, OFFLINE))));
-        assertEquals(4, redis.zcard(DUE));
-        ack.complete(null);
-        await(outbox.drain());
-        assertEquals(4, sent.size());
-        assertTrue(await(outbox.accepting()));
-        assertEquals(0, redis.dbsize());
-    }
-
-    @Test
-    void concurrentBrokersCannotBothTakeTheLastOnlineSlot() throws Exception {
-        var ack = new CompletableFuture<Void>();
-        try (var other = client.connect()) {
-            var left = new RedisSessionOutbox(connection.async(), event -> ack, 2);
-            var right = new RedisSessionOutbox(other.async(), event -> ack, 2);
-            assertTrue(await(left.accepting()));
-            assertTrue(await(right.accepting()));
-            var first = left.publish(event(1, ONLINE));
-            var second = right.publish(event(2, ONLINE));
-            boolean firstAccepted = await(first.handle((v, e) -> e == null));
-            boolean secondAccepted = await(second.handle((v, e) -> e == null));
-            assertNotEquals(firstAccepted, secondAccepted);
-            assertEquals(1, redis.zcard(DUE));
-            assertFalse(await(right.accepting()));
-            await(right.publish(event(3, OFFLINE)));
-            assertEquals(2, redis.zcard(DUE));
-            ack.complete(null);
-            await(left.drain());
-            await(right.drain());
-            assertEquals(0, redis.dbsize());
-        }
-    }
-
-    @Test
-    void failedRegistrationDoesNotBypassRedis() throws Exception {
-        var sent = new CompletableFuture<SessionEvent>();
-        var outbox = new RedisSessionOutbox(connection.async(), event -> {
-            sent.complete(event);
-            return completedFuture(null);
-        }, 4);
-        redis.set(DUE, "wrong-type");
-        assertThrows(ExecutionException.class, () -> await(outbox.accepting()));
-        assertThrows(ExecutionException.class, () -> await(outbox.publish(event(1, ONLINE))));
-        assertFalse(sent.isDone());
-    }
-
-    private static void expireOnlyLease() {
-        var ids = redis.zrange(DUE, 0, -1);
-        assertEquals(1, ids.size());
-        redis.zadd(DUE, 0, ids.getFirst());
-    }
-
-    private static SessionEvent event(long id, SessionEventType type) {
-        return SessionEvent.newBuilder().setEventId(ByteString.copyFrom(ByteBuffer.allocate(16).putLong(8, id)))
-                .setType(type).setScope("test").setEndpointId("sensor").setEpoch(7).build();
-    }
-
-    private static <T> T await(CompletionStage<T> stage) throws Exception {
-        return stage.toCompletableFuture().get(5, TimeUnit.SECONDS);
-    }
-}
-```
-
-- [ ] **Step 2: 验证红灯，确认失败来自尚缺的实现**
-
-Run: `mvn -pl aiot-broker -am test -Dtest='RedisSessionOutboxTest' -Dsurefire.failIfNoSpecifiedTests=false`
-
-Expected: FAIL，编译错误：尚未创建本任务的实现类型（见上方 Create 清单）。
-
-- [ ] **Step 3: 实现并接入本步接口**
-
-创建 `aiot-broker/src/main/java/com/aiot/broker/outbox/RedisSessionOutbox.java`：
-
-```java
-package com.aiot.broker.outbox;
-
-import com.aiot.broker.ingress.SessionEventPublisher;
-import com.aiot.contract.v1.SessionEvent;
-import com.google.protobuf.InvalidProtocolBufferException;
-import io.lettuce.core.ScriptOutputType;
-import io.lettuce.core.api.async.RedisAsyncCommands;
-
-import java.util.ArrayList;
-import java.util.Base64;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.HexFormat;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
-import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
-import java.util.concurrent.TimeUnit;
-import java.util.function.Supplier;
-
-import static java.lang.System.Logger.Level.ERROR;
-import static java.lang.System.Logger.Level.WARNING;
-import static java.util.concurrent.CompletableFuture.completedFuture;
-import static java.util.concurrent.CompletableFuture.failedFuture;
-
-/** 会话元数据的有界待发区。仅在待发期间按 eventId 去重，消费端仍须幂等。 */
-public final class RedisSessionOutbox implements SessionEventPublisher {
-
-    private static final System.Logger LOG = System.getLogger(RedisSessionOutbox.class.getName());
-    private static final String PREFIX = "aiot:{session-outbox}:";
-    // 同槽；due 的分数是租约到期或重试时刻，created 保留登记时间，供监控最老年龄。
-    private static final String[] KEYS = {
-            PREFIX + "due", PREFIX + "body", PREFIX + "owner", PREFIX + "failures", PREFIX + "created"
-    };
-    private static final long LEASE_MS = 30_000;
-    private static final String CLOCK = """
-            local t = redis.call('TIME')
-            local now = t[1] * 1000 + math.floor(t[2] / 1000)
-            """;
-    private static final String REGISTER = CLOCK + """
-            local id, body, owner = ARGV[1], ARGV[2], ARGV[3]
-            local previous = redis.call('HGET', KEYS[2], id)
-            if previous then
-                if previous ~= body then return redis.error_reply('conflicting session eventId') end
-                return 0
-            end
-            if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[4]) then
-                return redis.error_reply('session outbox capacity reached')
-            end
-            redis.call('ZADD', KEYS[1], now + ARGV[5], id)
-            redis.call('HSET', KEYS[2], id, body)
-            redis.call('HSET', KEYS[3], id, owner)
-            redis.call('ZADD', KEYS[5], now, id)
-            return 1
-            """;
-    private static final String CLAIM = CLOCK + """
-            local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, 64)
-            local batch = {}
-            for _, id in ipairs(ids) do
-                redis.call('ZADD', KEYS[1], now + ARGV[2], id)
-                redis.call('HSET', KEYS[3], id, ARGV[1])
-                table.insert(batch, id)
-                table.insert(batch, redis.call('HGET', KEYS[2], id))
-            end
-            return batch
-            """;
-    private static final String SETTLE = CLOCK + """
-            local id = ARGV[1]
-            if redis.call('HGET', KEYS[3], id) ~= ARGV[2] then return 0 end
-            redis.call('HDEL', KEYS[3], id)
-            if ARGV[3] == 'ack' then
-                redis.call('ZREM', KEYS[1], id)
-                redis.call('HDEL', KEYS[2], id)
-                redis.call('HDEL', KEYS[4], id)
-                redis.call('ZREM', KEYS[5], id)
-            else
-                local failures = redis.call('HINCRBY', KEYS[4], id, 1)
-                local delay = math.min(60000, 1000 * 2 ^ math.min(failures - 1, 6))
-                redis.call('ZADD', KEYS[1], now + delay, id)
-            end
-            return 1
-            """;
-
-    private final RedisAsyncCommands<String, String> redis;
-    private final SessionEventPublisher target;
-    private final int capacity;
-    private final Set<CompletableFuture<Void>> pending = new HashSet<>();
-    private final Map<String, CompletableFuture<Void>> submissions = new HashMap<>();
-    private CompletableFuture<Void> replay = completedFuture(null);
-
-    public RedisSessionOutbox(RedisAsyncCommands<String, String> redis, SessionEventPublisher target, int capacity) {
-        if (capacity < 2) throw new IllegalArgumentException("capacity must reserve closing space");
-        this.redis = Objects.requireNonNull(redis);
-        this.target = Objects.requireNonNull(target);
-        this.capacity = capacity;
-    }
-
-    /** 接入预检不占位；登记时还会原子复核，至少一半空间留给 OFFLINE。 */
-    public CompletionStage<Boolean> accepting() {
-        return attempt(() -> redis.zcard(KEYS[0])).thenApply(count -> count < capacity / 2);
-    }
-
-    /** 返回值只确认 Redis 登记，不等待目标 ACK。登记即领取首次租约。 */
-    @Override
-    public synchronized CompletableFuture<Void> publish(SessionEvent event) {
-        String id = HexFormat.of().formatHex(event.getEventId().toByteArray());
-        String owner = UUID.randomUUID().toString();
-        var registered = attempt(() -> {
-            if (id.length() != 32) throw new IllegalArgumentException("expected a 16-byte eventId");
-            int limit = switch (event.getType()) {
-                case ONLINE -> capacity / 2;
-                case OFFLINE -> capacity;
-                default -> throw new IllegalArgumentException("unknown session event type");
-            };
-            String body = Base64.getEncoder().encodeToString(event.toByteArray());
-            return redis.<Long>eval(REGISTER, ScriptOutputType.INTEGER, KEYS,
-                    id, body, owner, Integer.toString(limit), Long.toString(LEASE_MS));
-        }).whenComplete((result, error) -> {
-            if (error != null) LOG.log(ERROR, "Session registration failed, eventId=" + id, error);
-        });
-
-        // 同一终端首发只串行到提交，不等待 ACK。隔离可能阻塞的目标调用，避免占用 Lettuce I/O 线程。
-        String endpoint = event.getEndpointId();
-        var previous = submissions.getOrDefault(endpoint, completedFuture(null));
-        var issued = previous.thenCombineAsync(registered.exceptionally(error -> 0L), (ignored, fresh) ->
-                fresh == 1 ? deliver(id, owner, event) : CompletableFuture.<Void>completedFuture(null),
-                Thread::startVirtualThread);
-        CompletableFuture<Void> submitted = issued.handle((ignored, error) -> null);
-        submissions.put(endpoint, submitted);
-        var delivery = issued.thenCompose(stage -> stage);
-        pending.add(delivery);
-        delivery.whenComplete((ignored, error) -> {
-            synchronized (this) {
-                submissions.remove(endpoint, submitted);
-                pending.remove(delivery);
-            }
-        });
-        return registered.thenApply(ignored -> null);
-    }
-
-    /** 等待调用前的本机首发和一批到期重放完成；退避中的事件留待后续轮次。 */
-    public synchronized CompletionStage<Void> drain() {
-        if (replay.isDone()) {
-            String owner = UUID.randomUUID().toString();
-            replay = attempt(() -> redis.<List<String>>eval(CLAIM, ScriptOutputType.MULTI, KEYS,
-                    owner, Long.toString(LEASE_MS))).thenComposeAsync(batch -> replayBatch(owner, batch),
-                    Thread::startVirtualThread);
-        }
-        var work = new ArrayList<>(pending);
-        work.add(replay);
-        return CompletableFuture.allOf(work.toArray(CompletableFuture[]::new))
-                .whenComplete((ignored, error) -> {
-                    if (error != null) LOG.log(ERROR, "Session outbox drain failed", error);
-                });
-    }
-
-    private CompletableFuture<Void> replayBatch(String owner, List<String> batch) {
-        var work = new ArrayList<CompletableFuture<Void>>();
-        for (int i = 0; i < batch.size(); i += 2) {
-            String id = batch.get(i);
-            try {
-                var event = SessionEvent.parseFrom(Base64.getDecoder().decode(batch.get(i + 1)));
-                work.add(deliver(id, owner, event));
-            } catch (InvalidProtocolBufferException | IllegalArgumentException e) {
-                work.add(settle(id, owner, e));
-            }
-        }
-        return CompletableFuture.allOf(work.toArray(CompletableFuture[]::new));
-    }
-
-    private CompletableFuture<Void> deliver(String id, String owner, SessionEvent event) {
-        return attempt(() -> target.publish(event)).copy().orTimeout(LEASE_MS, TimeUnit.MILLISECONDS)
-                .handle((ignored, error) -> settle(id, owner, error)).thenCompose(stage -> stage);
-    }
-
-    private CompletableFuture<Void> settle(String id, String owner, Throwable error) {
-        if (error != null) LOG.log(WARNING, "Session retry scheduled, eventId=" + id, error);
-        return attempt(() -> redis.<Long>eval(SETTLE, ScriptOutputType.INTEGER, KEYS,
-                id, owner, error == null ? "ack" : "retry")).whenComplete((result, failure) -> {
-            if (failure != null) LOG.log(ERROR, "Session settlement failed, eventId=" + id, failure);
-        }).thenApply(ignored -> null);
-    }
-
-    private static <T> CompletableFuture<T> attempt(Supplier<CompletionStage<T>> action) {
-        try {
-            return action.get().toCompletableFuture();
-        } catch (RuntimeException e) {
-            return failedFuture(e);
-        }
-    }
-}
-```
-
-- [ ] **Step 4: 运行同一测试集，确认绿灯**
-
-Run: `mvn -pl aiot-broker -am test -Dtest='RedisSessionOutboxTest' -Dsurefire.failIfNoSpecifiedTests=false`
-
-Expected: PASS，`Tests run: 7, Failures: 0, Errors: 0, Skipped: 0`。
-
-- [ ] **Step 5: 核对暂存范围并提交**
-
-```bash
-git add -- aiot-broker/src/main/java/com/aiot/broker/outbox/RedisSessionOutbox.java \
-  aiot-broker/src/test/java/com/aiot/broker/outbox/RedisSessionOutboxTest.java
-git diff --cached --check
-git commit -m "feat: 上下线事件待发与重放"
-```
-
----
-
-### Task 9: 会话生命周期、抢占和确认
+### Task 8: 会话生命周期、抢占和确认
 
 **Files:**
 - Create: `aiot-broker/src/main/java/com/aiot/broker/session/SessionActor.java`
@@ -3600,7 +3109,7 @@ git commit -m "feat: 上下线事件待发与重放"
 - Consumes: Task 4 的分类与确认窗口、Task 5 的两个发布接口、Task 6 的目录与节点身份。
 - Produces: `SessionContext`、`SessionServices`、`SessionActor`、`SessionSupervisor`，网络层通过出站接口将写操作切回原 Channel。
 
-在会话内串行处理确认，监督者按完整归属处理抢占和迟到退出。不同键哈希碰撞不能造成 Actor 同名。会话测试使用手控回调，真实待发区在 Task 12 装配。
+在会话内串行处理确认，监督者按完整归属处理抢占和迟到退出。不同键哈希碰撞不能造成 Actor 同名。会话测试使用手控回调，真实的 Kafka 通道在 Task 11 装配。
 
 - [ ] **Step 1: 先创建测试与所需夹具**
 
@@ -4304,10 +3813,10 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
     private void publishSessionEvent(SessionEvent event) {
         try {
             services.events().publish(event).whenComplete((ok, err) -> {
-                if (err != null) log.error("Session event enqueue failed: {}", event.getType(), err);
+                if (err != null) log.error("Session event write failed: {}", event.getType(), err);
             });
         } catch (RuntimeException rejected) {
-            log.error("Session event enqueue rejected: {}", event.getType(), rejected);
+            log.error("Session event write rejected: {}", event.getType(), rejected);
         }
     }
 }
@@ -4506,7 +4015,7 @@ git commit -m "feat: 会话生命周期、抢占和确认"
 
 ---
 
-### Task 10: Topic 授权与 MQTT 校时
+### Task 9: Topic 授权与 MQTT 校时
 
 **Files:**
 - Create: `aiot-broker/src/main/java/com/aiot/broker/transport/MqttTimeSyncHandler.java`
@@ -4761,7 +4270,7 @@ git commit -m "feat: Topic 授权与 MQTT 校时"
 
 ---
 
-### Task 11: Netty 接入、复制前准入与背压
+### Task 10: Netty 接入、复制前准入与背压
 
 **Files:**
 - Create: `aiot-broker/src/main/java/com/aiot/broker/config/BrokerNettyConfig.java`
@@ -4776,7 +4285,7 @@ git commit -m "feat: Topic 授权与 MQTT 校时"
 - Test: `aiot-broker/src/test/java/com/aiot/broker/transport/MqttTestClient.java`
 
 **Interfaces:**
-- Consumes: Task 3 的验签器、Task 6～9 的目录、名单、待发区准入与会话，Task 10 的授权和校时。
+- Consumes: Task 3 的验签器、Task 6～8 的目录、名单与会话，Task 9 的授权和校时。
 - Produces: `BrokerNettyConfig.defaults(String, int)`、`ConnectionServices`、`MqttConnectionHandler`、`MqttBrokerServer.start()` / `stopAccepting()` / `close()`。
 
 先核对受控 MQTT 子集和身份，再登记归属。预读报文、载荷复制、邮箱、Kafka 回调和断连必须有明确的所有权及容量释放路径。测试夹具不使用真实设备。
@@ -4812,6 +4321,8 @@ import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECGenParameterSpec;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -4930,6 +4441,58 @@ class ConnectionFlowTest {
         channel.runPendingTasks();
         assertNull(channel.readOutbound());
         assertEquals(0, budget.inFlight(HISTORY));
+    }
+
+    @Test
+    void nodeSaturationPausesReadsWithoutClosingTheConnection() {
+        // 另一条连接占满节点级补传额度（8/10 = 80%），本连接自身窗口仍有余量
+        var shared = new IngressBudget(16, Duration.ofSeconds(2),
+            new IngressBudget.Limits(8, 4096, 10, 8 * 1024),
+            new IngressBudget.Limits(8, 4096, 10, 8 * 1024),
+            new IngressBudget.Limits(8, 4096, 10, 8 * 1024));
+        var other = shared.window();
+        List<IngressBudget.Window.Permit> held = new ArrayList<>();
+        for (int i = 0; i < 8; i++) held.add(other.tryAcquire(HISTORY, 1));
+
+        var nodeChannel = new EmbeddedChannel();
+        var nodeServices = new ConnectionServices(BrokerNettyConfig.defaults("localhost", 0), verifier,
+            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(), shared);
+        nodeChannel.pipeline().addLast("idleHandler", new IdleStateHandler(10, 0, 0));
+        nodeChannel.pipeline().addLast(new MqttConnectionHandler(nodeServices));
+        try {
+            nodeChannel.writeInbound(MqttTestClient.connect("box", token, 60));
+            nodeChannel.runPendingTasks();
+            var nodeSink = supervisor.expectMessageClass(SessionSupervisor.OpenSession.class).sink();
+            nodeSink.opened(actor.ref());
+            nodeChannel.runPendingTasks();
+            assertInstanceOf(MqttConnAckMessage.class, nodeChannel.readOutbound());
+            assertTrue(nodeChannel.config().isAutoRead());
+
+            nodeChannel.writeInbound(MqttTestClient.publish(TOPIC, AT_LEAST_ONCE, 7, new byte[12]));
+            nodeChannel.runPendingTasks();
+            var delivery = actor.expectMessageClass(SessionActor.InboundPublish.class).delivery();
+            assertTrue(nodeChannel.isActive());
+            assertFalse(nodeChannel.config().isAutoRead());
+            nodeSink.complete(delivery, true);
+            nodeChannel.runPendingTasks();
+            assertEquals(7, ((MqttPubAckMessage) nodeChannel.readOutbound()).variableHeader().messageId());
+            // 节点级额度仍被占着：继续暂停读取
+            assertFalse(nodeChannel.config().isAutoRead());
+
+            nodeChannel.advanceTimeBy(3, TimeUnit.SECONDS);
+            nodeChannel.runScheduledPendingTasks();
+            assertTrue(nodeChannel.isActive());
+            assertNull(nodeChannel.readOutbound());
+
+            held.forEach(IngressBudget.Window.Permit::close);
+            nodeChannel.advanceTimeBy(100, TimeUnit.MILLISECONDS);
+            nodeChannel.runScheduledPendingTasks();
+            assertTrue(nodeChannel.config().isAutoRead());
+            assertEquals(0, shared.inFlight(HISTORY));
+        } finally {
+            held.forEach(IngressBudget.Window.Permit::close);
+            nodeChannel.finishAndReleaseAll();
+        }
     }
 
     @Test
@@ -5072,7 +4635,6 @@ class MqttBrokerTest {
     private final RecordingEvents events = new RecordingEvents();
     private final InMemoryDirectory directory = new InMemoryDirectory();
     private final Set<String> revokedEndpoints = ConcurrentHashMap.newKeySet();
-    private CompletableFuture<Boolean> accepting = CompletableFuture.completedFuture(true);
 
     private DeviceJwtIssuer issuer;
     private ActorSystem<SessionSupervisor.Command> system;
@@ -5100,7 +4662,6 @@ class MqttBrokerTest {
             directory,
             system,
             Clock.systemUTC(),
-            () -> accepting,
             IngressBudget.defaults(16)
         );
         server = new MqttBrokerServer(services, null);
@@ -5208,17 +4769,6 @@ class MqttBrokerTest {
             );
             assertTrue(client.awaitClosedByServer());
         }
-    }
-
-    @Test
-    void checksOutboxBeforeTouchingDirectoryEvenOnFailure() throws Exception {
-        accepting = CompletableFuture.completedFuture(false);
-        assertEquals(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE,
-            connectReturnCode("tbox-017", token("tbox-017"), 60));
-        accepting = CompletableFuture.failedFuture(new IllegalStateException("outbox unavailable"));
-        assertEquals(MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE,
-            connectReturnCode("tbox-017", token("tbox-017"), 60));
-        assertTrue(directory.registered.isEmpty());
     }
 
     @Test
@@ -5685,6 +5235,8 @@ final class ChannelFlow {
     private final Runnable fail;
     private final Map<Delivery, Pending> pending = new HashMap<>();
     private final EnumSet<IngressPriority> paused = EnumSet.noneOf(IngressPriority.class);
+    // 节点级额度到高水位时只暂停读取，不计时断开；nodePause 记录触发级，回落后清除。
+    private IngressPriority nodePause;
     private long nextTicket;
     private ScheduledFuture<?> resumeCheck;
     private ScheduledFuture<?> pauseTimeout;
@@ -5707,8 +5259,11 @@ final class ChannelFlow {
             }
             budget.dropQos0();
         }
-        if (window.atLeast(priority, 80)) {
+        if (window.localAtLeast(priority, 80)) {
             paused.add(priority);
+            refreshReads();
+        } else if (nodePause == null && window.nodeAtLeast(priority, 80)) {
+            nodePause = priority;
             refreshReads();
         }
         if (permit == null) return null;
@@ -5752,15 +5307,26 @@ final class ChannelFlow {
 
     void refreshReads() {
         if (!ctx.channel().isActive()) return;
-        paused.removeIf(priority -> !window.atLeast(priority, 60));
-        boolean ready = paused.isEmpty() && ctx.channel().isWritable();
+        paused.removeIf(priority -> !window.localAtLeast(priority, 60));
+        if (nodePause != null && !window.nodeAtLeast(nodePause, 60)) nodePause = null;
+        boolean ready = paused.isEmpty() && nodePause == null && ctx.channel().isWritable();
         ctx.channel().config().setAutoRead(ready);
         if (ready) {
             cancelChecks();
-        } else if (pauseTimeout == null) {
-            // 节点水位可能由其他连接归还，不能只靠本连接的 Kafka 回调来唤醒。
+            return;
+        }
+        // 节点水位可能由其他连接归还，不能只靠本连接的 Kafka 回调来唤醒。
+        if (resumeCheck == null) {
             resumeCheck = ctx.executor().scheduleWithFixedDelay(this::refreshReads, 50, 50, TimeUnit.MILLISECONDS);
-            pauseTimeout = ctx.executor().schedule(fail, budget.timeoutNanos(), TimeUnit.NANOSECONDS);
+        }
+        // 只有连接自身窗口到高水位才计时断开；节点级饱和时断开全部连接只会制造重连洪峰。
+        if (!paused.isEmpty()) {
+            if (pauseTimeout == null) {
+                pauseTimeout = ctx.executor().schedule(fail, budget.timeoutNanos(), TimeUnit.NANOSECONDS);
+            }
+        } else if (pauseTimeout != null) {
+            pauseTimeout.cancel(false);
+            pauseTimeout = null;
         }
     }
 
@@ -5771,8 +5337,11 @@ final class ChannelFlow {
     }
 
     private void cancelChecks() {
-        if (pauseTimeout != null) {
+        if (resumeCheck != null) {
             resumeCheck.cancel(false);
+            resumeCheck = null;
+        }
+        if (pauseTimeout != null) {
             pauseTimeout.cancel(false);
             pauseTimeout = null;
         }
@@ -5794,8 +5363,6 @@ import com.aiot.common.auth.DeviceJwtVerifier;
 import org.apache.pekko.actor.typed.ActorRef;
 
 import java.time.Clock;
-import java.util.concurrent.CompletionStage;
-import java.util.function.Supplier;
 
 /** 每条连接的 Handler 共享的依赖。 */
 public record ConnectionServices(
@@ -5805,7 +5372,6 @@ public record ConnectionServices(
     SessionDirectory directory,
     ActorRef<SessionSupervisor.Command> supervisor,
     Clock clock,
-    Supplier<CompletionStage<Boolean>> accepting,
     IngressBudget budget
 ) {}
 ```
@@ -5901,16 +5467,21 @@ public final class IngressBudget {
             return new Permit(i, lane, bytes);
         }
 
-        boolean atLeast(IngressPriority priority, int percent) {
+        /** 本连接的窗口是否达到 percent%。 */
+        boolean localAtLeast(IngressPriority priority, int percent) {
             int i = priority.ordinal();
             Lane lane = lanes.get(priority);
-            Limits limits = lane.limits;
-            Usage node = lane.used.get();
             return total * 100L >= (long) maxCount * percent
-                || counts[i] * 100L >= (long) limits.localCount * percent
-                || sizes[i] * 100L >= (long) limits.localBytes * percent
-                || node.count * 100L >= (long) limits.nodeCount * percent
-                || node.bytes * 100L >= (long) limits.nodeBytes * percent;
+                || counts[i] * 100L >= (long) lane.limits.localCount * percent
+                || sizes[i] * 100L >= (long) lane.limits.localBytes * percent;
+        }
+
+        /** 本级在节点上（全部连接合计）的额度是否达到 percent%。 */
+        boolean nodeAtLeast(IngressPriority priority, int percent) {
+            Lane lane = lanes.get(priority);
+            Usage node = lane.used.get();
+            return node.count * 100L >= (long) lane.limits.nodeCount * percent
+                || node.bytes * 100L >= (long) lane.limits.nodeBytes * percent;
         }
 
         final class Permit implements AutoCloseable {
@@ -6238,21 +5809,10 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         // 目录返回前不读取后续报文，避免终端紧跟 CONNECT 发出的 PUBLISH 在会话建立前到达
         ctx.channel().config().setAutoRead(false);
         try {
-            services.accepting().get().whenComplete((ok, acceptingError) ->
-                ctx.executor().execute(() -> {
-                    if (acceptingError != null || !Boolean.TRUE.equals(ok)) {
-                        reject(ctx, MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
-                        return;
-                    }
-                    try {
-                        services.directory().register(sessionKey, connectionId).whenComplete((registration, error) ->
-                            ctx.executor().execute(() -> onRegistered(ctx, claims, keepAlive, registration, error)));
-                    } catch (RuntimeException e) {
-                        onRegistered(ctx, claims, keepAlive, null, e);
-                    }
-                }));
+            services.directory().register(sessionKey, connectionId).whenComplete((registration, error) ->
+                ctx.executor().execute(() -> onRegistered(ctx, claims, keepAlive, registration, error)));
         } catch (RuntimeException e) {
-            reject(ctx, MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
+            onRegistered(ctx, claims, keepAlive, null, e);
         }
     }
 
@@ -6533,7 +6093,7 @@ git commit -m "feat: Netty 接入、复制前准入与背压"
 
 ---
 
-### Task 12: 启动、停机与真实依赖联调
+### Task 11: 启动、停机与真实依赖联调
 
 **Files:**
 - Create: `aiot-broker/src/main/java/com/aiot/broker/BrokerApplication.java`
@@ -6544,7 +6104,7 @@ git commit -m "feat: Netty 接入、复制前准入与背压"
 - Test: `aiot-broker/src/test/java/com/aiot/broker/BrokerApplicationTest.java`
 
 **Interfaces:**
-- Consumes: Task 1～11 的 Broker 组件、Spring Boot 生命周期、真实 Valkey 和单节点 Kafka 容器。
+- Consumes: Task 1～10 的 Broker 组件、Spring Boot 生命周期、真实 Valkey 和单节点 Kafka 容器。
 - Produces: `BrokerProperties`、`BrokerApplication`、`BrokerRuntime.start()` / `stop()` / `mqttPort()` 与运行配置。
 
 端到端比对目录、Kafka 头和两条会话事件的连接标识；核对修订号、线路字节与拒绝条件。消费者不能依靠跨 Topic 抵达顺序推断连接归属。
@@ -6857,7 +6417,6 @@ import com.aiot.broker.config.BrokerNettyConfig;
 import com.aiot.broker.config.BrokerProperties;
 import com.aiot.broker.directory.RedisSessionDirectory;
 import com.aiot.broker.ingress.KafkaIngressPublisher;
-import com.aiot.broker.outbox.RedisSessionOutbox;
 import com.aiot.broker.session.SessionServices;
 import com.aiot.broker.session.SessionSupervisor;
 import com.aiot.broker.transport.ConnectionServices;
@@ -6899,7 +6458,6 @@ public class BrokerRuntime implements SmartLifecycle {
     private StatefulRedisConnection<String, String> redisConnection;
     private NodeRegistry nodeRegistry;
     private KafkaIngressPublisher publisher;
-    private RedisSessionOutbox outbox;
     private ActorSystem<SessionSupervisor.Command> actorSystem;
     private MqttBrokerServer server;
     private ScheduledExecutorService scheduler;
@@ -6951,10 +6509,9 @@ public class BrokerRuntime implements SmartLifecycle {
 
         RedisSessionDirectory directory = new RedisSessionDirectory(redis, node);
         publisher = new KafkaIngressPublisher(properties.kafkaBootstrapServers(), properties.kafkaMaxInFlight());
-        outbox = new RedisSessionOutbox(redis, publisher, properties.sessionOutboxCapacity());
         actorSystem = ActorSystem.create(
             SessionSupervisor.create(new SessionServices(
-                publisher, outbox, directory, node, properties.maxInFlightPerSession()
+                publisher, publisher, directory, node, properties.maxInFlightPerSession()
             )),
             "aiot-broker"
         );
@@ -6963,7 +6520,7 @@ public class BrokerRuntime implements SmartLifecycle {
             .withLimits(properties.maxMqttFrameBytes(), properties.minKeepAliveSeconds(), properties.maxKeepAliveSeconds());
         server = new MqttBrokerServer(
             new ConnectionServices(nettyConfig, verifier, revocations, directory, actorSystem, Clock.systemUTC(),
-                outbox::accepting, IngressBudget.defaults(properties.maxInFlightPerSession())),
+                IngressBudget.defaults(properties.maxInFlightPerSession())),
             sslContext
         );
         mqttPort = server.start();
@@ -6978,7 +6535,6 @@ public class BrokerRuntime implements SmartLifecycle {
         }));
         schedule("JWT key sync", properties.syncInterval().toMillis(), keyRefresher::refresh);
         schedule("revocation sync", properties.syncInterval().toMillis(), revocations::refresh);
-        schedule("session outbox", 500, outbox::drain);
         schedule("directory cleanup", 500, () -> {
             directory.reconcile();
             return java.util.concurrent.CompletableFuture.completedFuture(null);
@@ -7040,12 +6596,6 @@ public class BrokerRuntime implements SmartLifecycle {
         if (server != null) {
             server.close();
         }
-        if (outbox != null) {
-            try {
-                outbox.drain().toCompletableFuture().get(5, TimeUnit.SECONDS);
-            } catch (Exception e) {
-                log.warn("Session drain incomplete; registered events remain recoverable: {}", e.toString());
-            }
         }
         if (publisher != null) {
             try {
@@ -7104,7 +6654,6 @@ public record BrokerProperties(
     @DefaultValue("2s") Duration redisTimeout,
     @DefaultValue("127.0.0.1:9092") String kafkaBootstrapServers,
     @DefaultValue("20000") int kafkaMaxInFlight,
-    @DefaultValue("500000") int sessionOutboxCapacity,
     @DefaultValue("131072") int maxMqttFrameBytes,
     @DefaultValue("30") int minKeepAliveSeconds,
     @DefaultValue("300") int maxKeepAliveSeconds,
@@ -7184,13 +6733,13 @@ git commit -m "feat: 启动、停机与真实依赖联调"
 
 ---
 
-### Task 13: 运行手册与阶段验收
+### Task 12: 运行手册与阶段验收
 
 **Files:**
 - Create: `docs/ops/broker-runbook.md`
 
 **Interfaces:**
-- Consumes: 已有运行配置及 Task 12 的端到端测试。
+- Consumes: 已有运行配置及 Task 11 的端到端测试。
 - Produces: `docs/ops/broker-runbook.md`。
 
 完整回归与故障验证分开。单节点容器不能证明生产三副本容灾，也不能代替真实压测。
@@ -7292,7 +6841,7 @@ redis-cli ZREMRANGEBYSCORE aiot:jwt:revoked -inf "$(date +%s%3N)"
 | `0x05` 未授权 | 凭据已吊销，或 Client ID 与 JWT 的 `sub` 不一致 | 重新向 Bootstrap 换票 |
 | `0x01` 协议版本不可接受（MQTT 5 客户端收到 `0x84`） | 协议版本不是 3.1.1 | 改用 MQTT 3.1.1 |
 
-被拒绝的建连不产生会话事件。已建立的连接断开时，下线事件携带原因码：`NORMAL_DISCONNECT`、`KEEPALIVE_TIMEOUT`（读空闲超过 1.5 倍 Keep Alive）、`SUPERSEDED`（被同一终端的新连接抢占）、`PROTOCOL_ERROR`（QoS 2、重复 `CONNECT`、超长报文，或单连接未确认的 QoS 1 超过上限）、`NOT_AUTHORIZED`（发布到自己命名空间之外）、`PERSIST_FAILED`（Kafka 首写失败或超时）、`CONNECTION_LOST`、`BROKER_SHUTDOWN`。`FORCED`、`DRAINING`、`NODE_FAILED` 留给后续计划。
+被拒绝的建连不产生会话事件。已建立的连接断开时，下线事件携带原因码：`NORMAL_DISCONNECT`、`KEEPALIVE_TIMEOUT`（读空闲超过 1.5 倍 Keep Alive）、`SUPERSEDED`（被同一终端的新连接抢占）、`PROTOCOL_ERROR`（QoS 2、重复 `CONNECT`、超长报文，或单连接未确认的 QoS 1 超过上限）、`NOT_AUTHORIZED`（发布到自己命名空间之外）、`PERSIST_FAILED`（Kafka 首写失败或超时，或连接自身窗口到高水位后超过准入超时）、`CONNECTION_LOST`、`BROKER_SHUTDOWN`。`FORCED`、`DRAINING`、`NODE_FAILED` 留给后续计划。节点级额度到高水位时 Broker 只暂停该连接读取，额度回落后自动恢复，不以此断开连接。
 
 ## 7. Linux、JVM 与 Netty 基线
 
