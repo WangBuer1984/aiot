@@ -8,7 +8,7 @@ AIoT 负责让授权终端与云端应用可靠地交换信令，并提供通用
 
 V1.4 保留单企业、三个部署单元、Kafka 24 小时保留及两种演示协议。此次修订明确了上行准入与背压（第 5 节）、派发恢复与结果查询（第 6 节）、连接归属与连接记录（第 7、8 节）。[路线图](../plans/2026-12-17-aiot-implementation-roadmap.md)先以计划 0 冻结公共契约，再按阶段验收。
 
-第 1 至 3 节是系统说明，依次是决策与边界、功能架构、技术架构；第 4 至 9 节是关键设计与验证门槛；第 10、11 节是延后的设计与参考依据。
+第 1 至 3 节是系统说明，依次是决策与边界、功能架构、技术架构；第 4 至 9 节是关键设计与验证门槛；第 10、11 节是延后的设计与参考依据；第 12 节是面向教学的技术选型与设计要点归纳。
 
 ## 1. 决策与边界
 
@@ -750,3 +750,106 @@ PUBLISH/s      M = B × m
 - [Netty MQTT](https://netty.io/4.2/api/io/netty/handler/codec/mqtt/package-summary.html)、[Pekko Typed 交互](https://pekko.apache.org/docs/pekko/current/typed/interaction-patterns.html) 与 [邮箱](https://pekko.apache.org/docs/pekko/current/typed/mailboxes.html)：编解码、异步处理与背压边界。
 - [TBMQ 架构](https://tbmq.io/docs/architecture/)、[ThingsBoard Actor](https://thingsboard.io/docs/reference/architecture/actor-system/)、[IoT Gateway](https://thingsboard.io/docs/iot-gateway/what-is-thingsboard-iot-gateway/)：借鉴可靠接入、设备状态隔离与协议转换，不依赖这些服务部署。
 - [阿里云物联网平台功能](https://help.aliyun.com/zh/iot/product-overview/features)、[物模型](https://help.aliyun.com/zh/iot/user-guide/what-is-a-tsl-model)、[消息流转](https://help.aliyun.com/zh/iot/user-guide/compare-data-forwarding-features)：仅参考产品、设备与应用接口的职责划分，不要求接入阿里云或改造为 Alink。
+
+## 12. 技术选型原则与设计要点
+
+本节面向教学与宣讲，用「要解决的问题 → 选型原则 → 技术特点 → 关键取舍」的方式归纳前文的设计，不引入新的设计决策；与前文冲突时，以第 1 至 10 节为准。
+
+### 12.1 平台要解决的问题
+
+平台的定位是：为新能源汽车的「车、电池、桩、站」提供可靠的信令通道和通用设备运维能力，不承担车辆档案、换电交易、业务告警等业务处理。
+
+| 问题 | 难点 | 设计回应 |
+| --- | --- | --- |
+| 海量终端长连接与持续上报 | 10 万辆车、每车每 10 秒约 22 帧、净上行约 6～9 Gbit/s | 自研 Netty MQTT Broker；上行按级别写 Kafka，Kafka 与接入节点独立定容 |
+| 上行不能丢 | 终端弱网、Broker 崩溃、Kafka 抖动 | Kafka 作为第一持久化节点，明确写入成功后才回 `PUBACK`；超时一律算结果未知，不降级为内存确认 |
+| 厂商私有协议各不相同 | T-Box 用 CAN 组成的十六进制帧，桩/站用 Protobuf | 载荷格式按产品声明；差异全部收敛到 `aiot-protocol` 插件，Broker 不解析载荷 |
+| 断网补传不能堵住实时回执 | 历史补传量大，与 RRPC 回执混在同一队列 | 写 Kafka 之前按 Topic 分为 control（P0）、telemetry（P1）、history（P2），各自独立队列与 Producer |
+| 下行指令要可靠、可查询、可重试 | 网络超时、Broker 重启、设备重复执行 | 持久化派发状态机（`READY → CLAIMED → SENDING → ACCEPTED/NOT_SENT/UNKNOWN`）+ 应用层重试 + 幂等键；未知结果不盲发 |
+| 通用设备运维能力 | 影子、配置、批量任务、OTA、文件、校时 | 七项 P0；远程配置、OTA、文件传输共用「通知 + 回执」状态机 |
+| 连接归属与故障恢复 | 跨节点重连、旧连接迟到回调、Redis 切换丢写 | Redis 会话目录 + `connectionId` + `epoch` + 节点心跳；注销、投递、踢线都比较完整归属快照 |
+| 发布或故障不能雪崩 | 3 节点各 80% 水位时滚动发布会把剩余节点打挂 | N+1 静态容量基线、四个自保护阈值、发布前检查、先扩后缩、`preStop` 限速排空 |
+| 终端与应用的安全边界 | 设备身份、应用权限、内部 Topic 保护 | 一机一证（mTLS）换短期 ES256 JWT，Broker 本地验签 + 吊销名单；应用独立身份 + Kafka ACL，不暴露内部 Topic |
+| 容量与成本要可解释 | HEX 文本使存储翻倍，副本与保留窗口影响磁盘 | 容量模型给出算例；Kafka 3 副本、`min.insync.replicas=2`、保留 24 小时；明确 HEX 的 2 倍存储是有意取舍 |
+| 多应用接入，但不想引入租户体系 | 契约与权限模型复杂度 | 首版单企业：`scope` 只表示环境，按应用授权，不做多租户 |
+
+### 12.2 技术选型原则
+
+1. **先划边界，再选技术。** 平台只做信令与通用运维，业务处理交给外部系统。边界清楚后，才不会为「可能有用」的功能引入不必要的复杂度。
+2. **能用现成机制解决的，不自建。** 用 Kafka 做第一持久化节点而不是自建队列；用 Redis 做会话目录与心跳而不是自研集群治理；用 Pekko Typed 做会话 Actor 而不是自研框架；会话事件直接写 Kafka，不另建 Redis 待发区。
+3. **没有实机证据的，不提前设计。** 真实 T-Box 的详细编解码放到首版之后，先用演示协议跑通主链路；把实机协议基线列为门槛 1，拿到脱敏原帧后再实现。
+4. **把复杂度收敛到一层。** Broker 对载荷完全不透明，两种载荷格式的差异只存在于 `aiot-protocol` 插件中。换协议时新增插件、发布新产品修订即可，Broker、平台其余模块和应用接口都不改。
+5. **可靠性边界必须能一句话说清。** 「Kafka 明确成功、前序无确认缺口、连接代次有效，才回 `PUBACK`」；`send()` 返回、内存排队、`tell()` 都不算成功。说不清的边界，就是没设计的边界。
+6. **故障语义要显式化。** 下行投递区分 `ACCEPTED`、`NOT_SENT`、`UNKNOWN`；`UNKNOWN` 先核查原节点，不能当 `NOT_SENT` 重发。连接归属用 `connectionId` 加 `epoch`，旧回调一律丢弃；迟到回复有保护期，避免误关联。
+7. **做受控子集，不宣称通用。** 首版只实现 MQTT 3.1.1 的 QoS 0/1，要求 `Clean Session=1`，拒绝遗嘱、保留消息和 QoS 2，并明确不宣称通用 MQTT Broker 一致性。少做，但做对。
+8. **能力按产品声明，不隐含承诺。** 产品模板带三项终端能力开关：能否可靠关联回执、能否按操作号去重、能否校验指令有效期。不支持的能力，相关操作直接拒绝受理，而不是先接受再尽力。
+9. **安全默认最小权限。** 终端用一机一证换短期 JWT；应用用独立身份；内部 Kafka Topic 不对外；对外 Topic 用 ACL 按应用授权。两侧不共享凭据、私有协议或数据库。
+10. **简化优先，但留下演进条件。** 单企业就不做多租户；需要向第二家企业开放时再评估，第 10 节写明触发条件。延后的设计不是忘了，而是现在不做、且知道什么时候该做。
+11. **用验收门槛代替口头承诺。** 四道门槛：实机协议基线、最小 PoC、协议一致性与故障注入、高水位发布与压测。未完成前，不承诺节点数、百万连接或固定延迟。
+
+### 12.3 技术特点
+
+**部署形态**
+
+- 三个部署单元：`aiot-broker` 负责连接与上行首写，`aiot-platform` 负责解码、影子、请求、任务与 OpenAPI，`aiot-bootstrap` 负责 mTLS 换票。
+- 平台无状态，状态只存在于 Kafka、PostgreSQL 和 Redis/Valkey。
+
+**接入与上行**
+
+- 两阶段建连：终端先用 mTLS 请求调度接口，换取 LB 域名与短期 JWT，再建立 MQTT over TLS。
+- Netty 终止 TLS 并负责 MQTT 编解码；每条连接一个 Pekko `SessionActor`，会话只活在连接内，`Session Present` 恒为 0，新连接抢占旧连接。
+- 上行在复制前做分级准入：连接级与节点级、条数与字节，按级别隔离提交队列与 Producer；QoS 0 另有单连接 token-bucket 速率限制。
+- Kafka `acks=all` 确认后，按 `rxSeq` 有序回 `PUBACK`；校时请求走 Broker 本地快路径，不写 Kafka。
+
+**下行与运维**
+
+- OpenAPI 幂等受理，PostgreSQL 派发表记录状态，经 gRPC 直达持有连接的 Broker，结果经 Kafka 回流。
+- 没有协议层重传；所有重发都是应用层重试，每次产生新的 `deliveryId`。
+- RRPC 经 Redis 发布订阅唤醒等待方，超时边界再查库。
+- 七项 P0：设备影子、RRPC、远程配置、批量任务、OTA 通信、文件传输、NTP 校时。
+
+**协议与数据**
+
+- 产品发布不可变的 `productRevision`，插件按修订选择；信号矩阵是数据不是代码，随修订发布。
+- 大包护栏：帧长上限加流式有界解压；坏帧与未知版本进入死信 Topic。
+- 标识体系：`eventId`、`messageId`、`deliveryId` 用本地 UUIDv7；`protocolSeq` 由 Redis 按设备分配；`rxSeq` 只在连接内有效；`epoch` 与 `connectionId` 共同标识连接归属。
+
+**容量与发布**
+
+- N+1 静态容量基线；连接数、建连速率、堆外内存、Kafka 在途四个阈值各自独立，不做加权平均。
+- 发布前检查水位，滚动策略固定为先扩后缩，旧实例在 `preStop` 中限速排空。
+
+**可观测**
+
+- Prometheus 指标只用低基数维度；连接记录按 `connectionId` 合并；下行按 `messageId` 查询阶段；死信带原因与解码器版本。
+
+### 12.4 技术栈与职责
+
+| 技术 | 用在哪里 | 选择理由 |
+| --- | --- | --- |
+| Java 25 + Spring Boot | 全部部署单元 | 团队统一技术栈；虚拟线程承载阻塞 I/O |
+| Netty | `aiot-broker` | 终止 TLS、复用 MQTT 编解码器、精细控制背压 |
+| Apache Pekko Typed | 仅 Broker 会话 | 每连接一个 Actor，串行处理确认与在途；不叠加 Cluster Sharding、Remoting 或 Persistence |
+| Kafka | 上行第一持久化、结果回流、对外订阅 | 高吞吐，副本与保留策略成熟 |
+| Redis/Valkey | 会话目录、节点心跳、吊销名单、RRPC 唤醒 | 低延迟协调；主从加自动故障切换，不使用 Cluster |
+| PostgreSQL | 控制面元数据、请求、派发、任务、连接记录 | 事务与条件更新；活跃记录不分区，历史按月归档 |
+| Protobuf / gRPC | 内部契约，平台到 Broker 的投递、核查与踢线 | 跨进程契约清晰，与终端 Protobuf 协议分开定义 |
+| X.509 + ES256 JWT | 终端建连 | 一机一证加短期令牌，Broker 本地验签 |
+| 对象存储 | 固件、日志等大文件 | MQTT 只做协商，文件走 HTTPS |
+
+### 12.5 关键取舍案例
+
+1. **参考开源，但自研 Broker。** TBMQ 与 ThingsBoard 提供了架构思路，但会话、确认、分级与业务耦合，最终选择自研 `aiot-broker`，把开源系统当参考而不是依赖。
+2. **Actor 还是虚拟线程。** Broker 会话用 Pekko（串行、状态、监督），平台用虚拟线程（阻塞 I/O）；两者分工明确，不用一套机制解决两类问题。
+3. **Kafka 先持久化，而不是先写 PostgreSQL。** 去掉原帧收件箱，让 Kafka 成为第一持久化节点，减少一次写放大。
+4. **会话事件 outbox 的加与删。** 先设计了 Redis 待发区来补发事件，评审后认为它没有比「直写 Kafka 加节点心跳补偿」更强的保证，反而增加 Redis 依赖，于是删除。这是避免过度设计的典型例子。
+5. **节点饱和时的行为。** 最初「暂停超时就断连」会在 Kafka 变慢时让整节点同时断开；后来改为「节点级饱和只暂停读取，连接自身窗口超时才断开」。用故障场景反推设计，而不是堆功能。
+6. **单企业不做多租户。** `scope` 只表示环境，删掉 `tenantId`，契约和 Kafka Key 都简化；第 10 节写明何时重新评估。
+7. **HEX 原帧保留。** T-Box 线路上是 HEX 文本，存储翻倍，但保留原样便于排查；这是明确写下代价的取舍，不是疏忽。
+8. **演示协议先行。** 不等实机协议，先用两个演示插件跑通平台主链路，真实协议后置。
+
+### 12.6 小结
+
+> 边界先定、复杂度收敛、确认边界说清、故障语义显式、能现成不自建、没证据不提前设计。
+
+这六句既是本平台的选型原则，也是评审时判断是否过度设计的尺子。
