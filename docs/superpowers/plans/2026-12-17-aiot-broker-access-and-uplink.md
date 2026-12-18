@@ -29,7 +29,7 @@
 ## 前置条件
 
 - OpenJDK 25 与 Maven 3.9+。
-- 本机可用的 Docker：Task 6、7、11 的测试用 Testcontainers 启动 `valkey/valkey:8-alpine` 与 `apache/kafka-native:4.1.0`。
+- 本机可用的 Docker：Task 6、7、11 的测试用 Testcontainers 启动 `valkey/valkey:8-alpine` 与 `apache/kafka-native:4.1.0`。单节点 Kafka 容器仅验证功能，不验证生产集群的副本、故障切换和保留策略。
 - 所有命令在仓库根目录执行。
 
 ## 本计划做出的设计取舍
@@ -5347,10 +5347,12 @@ git commit -m "feat(broker): Spring Boot 装配、有序停机与 Valkey/Kafka �
 | 依赖 | 要求 |
 | --- | --- |
 | Redis / Valkey | 主从加自动故障切换（如 Sentinel）。**不使用 Redis Cluster**：建连脚本会修改上一个持有节点的会话集合，该键无法与会话键落在同一槽位。 |
-| Kafka | 预先创建 `aiot.ingress.control.v1`、`aiot.ingress.telemetry.v1`、`aiot.ingress.history.v1`，关闭自动建 Topic。生产起点：3 副本、`min.insync.replicas=2`、`unclean.leader.election.enable=false`、`cleanup.policy=delete`。 |
+| Kafka | 生产集群至少 3 个 Kafka Broker，预先创建 `aiot.ingress.control.v1`、`aiot.ingress.telemetry.v1`、`aiot.ingress.history.v1`，关闭自动建 Topic。每分区 3 副本，跨独立故障域，`min.insync.replicas=2`、`unclean.leader.election.enable=false`。 |
 | TLS | PEM 格式的服务端证书链与 PKCS#8 私钥，证书 SAN 覆盖 Bootstrap 下发的入口域名。 |
 | JWT 公钥 | 启动前 Redis 中至少有一把公钥（见第 4 节），否则进程拒绝启动。 |
 | 负载均衡 | 四层透传，TLS 在 Broker 终止。会话事件里的对端地址取自 TCP 连接，负载均衡不保留源地址时记录到的是负载均衡地址；本版不解析 PROXY protocol。 |
+
+上线前用 Kafka Admin 或运维工具核对每个分区的副本分布、ISR 和 Topic 生效配置。保留 24 小时：`cleanup.policy=delete`、`retention.ms=86400000`、`retention.bytes=-1`。这些是集群和 Topic 的配置，不由 MQTT Broker 的生产者设置。按日志段清理需留磁盘余量；监控最老未消费记录年龄，确保中断恢复和积压追赶在保留窗口内完成。
 
 ## 2. 配置项
 
