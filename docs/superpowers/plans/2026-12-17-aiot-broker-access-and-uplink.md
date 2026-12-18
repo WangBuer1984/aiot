@@ -4,7 +4,7 @@
 
 **Goal:** 交付一个可运行的 `aiot-broker`：终端携带 Bootstrap 签发的 JWT 通过 MQTT 3.1.1 over TLS 建连，上行原帧分级首写 Kafka 并按序确认，连接的上下线写成会话事件，会话归属登记在 Redis 会话目录。
 
-**Architecture:** 对应[架构设计 V1.2](../specs/2026-12-17-aiot-architecture-design.md) 的 `aiot-broker` 部署单元，覆盖第 5 节（上行可靠性、分级与校时）、第 7.2 节（会话目录与节点心跳）、第 7.3 节第 4、5 条（同节点抢占、连接内会话）与第 7.4 节第 5、6 条（本地验签、吊销名单）。Netty 负责 TLS、MQTT 编解码与入站校验，把不可变的字节载荷交给每连接一个的 Pekko Typed `SessionActor`；Actor 经有界发送通道写入对应优先级的 Kafka Topic，确认前缀连续后才回 `PUBACK`。Broker 只依赖 Kafka 与 Redis，不连接 PostgreSQL。本计划是[实施路线图](2026-12-17-aiot-implementation-roadmap.md)六份计划中的第一份。
+**Architecture:** 对应[架构设计 V1.3](../specs/2026-12-17-aiot-architecture-design.md) 的 `aiot-broker` 部署单元，覆盖第 5 节（上行可靠性、分级与校时）、第 7.2 节（会话目录与节点心跳）、第 7.3 节第 4、5 条（同节点抢占、连接内会话）与第 7.4 节第 5、6 条（本地验签、吊销名单）。Netty 负责 TLS、MQTT 编解码与入站校验，把不可变的字节载荷交给每连接一个的 Pekko Typed `SessionActor`；Actor 经有界发送通道写入对应优先级的 Kafka Topic，确认前缀连续后才回 `PUBACK`。Broker 只依赖 Kafka 与 Redis，不连接 PostgreSQL。本计划是[实施路线图](2026-12-17-aiot-implementation-roadmap.md)六份计划中的第一份。
 
 **Tech Stack:** Java 25 LTS、Maven 3.9+、Spring Boot `4.0.10`、Netty `4.2.22.Final`、Apache Pekko Typed `2.0.0`（Scala 2.13）、Kafka 客户端 `4.4.0`、Lettuce `6.8.2.RELEASE`（由 Spring Boot 管理）、`nimbus-jose-jwt` `10.11.1`、Protobuf `4.37.0`、`uuid-creator` `6.1.1`、JUnit 5、Testcontainers `2.0.5`（由 Spring Boot 管理）。
 
@@ -17,7 +17,7 @@
 - **Broker 不连接 PostgreSQL，建连路径上没有数据库事务。**
 - 会话目录只在建连和断连时写，禁止逐连接续期；心跳按节点而不是按连接。Redis 不可用时保持存量连接和上行，拒绝新建连。
 - `epoch` 由 Redis 会话目录脚本原子分配，单设备严格递增；不得用 Broker 本机时间戳或随机数替代。所有跨异步边界的回调都要比对 `epoch`，不符即丢弃。
-- 上行分级在写入 Kafka 之前完成，只按授权 Topic 分流：`aiot.ingress.control.v1`、`aiot.ingress.telemetry.v1`、`aiot.ingress.history.v1`。Kafka Key 为规范化的「环境、租户、终端」。
+- 上行分级在写入 Kafka 之前完成，只按授权 Topic 分流：`aiot.ingress.control.v1`、`aiot.ingress.telemetry.v1`、`aiot.ingress.history.v1`。首版单企业内部使用，Kafka Key 为 `scope:endpointId`，`scope` 只标识环境。
 - 对 QoS 1，只有 Kafka 明确成功、前序无确认缺口、原连接代次仍有效时才发送 `PUBACK`。`send()` 返回、内存排队或 `ActorRef.tell()` 都不代表写入成功。
 - MQTT 四时间戳校时走 QoS 0，由 Broker 本地直回，不写 Kafka。校时报文是所有产品相同的定长帧，不随产品的载荷格式变化。
 - Broker 不解析业务载荷：T-Box 的厂商十六进制帧（首款型号在线路上是 HEX 文本）与其余终端的 Protobuf 报文都按不透明字节处理，原样写入 Kafka，格式差异由计划 4 的协议插件处理。
@@ -69,7 +69,7 @@ aiot-contract/src/main/proto/aiot/contract/v1/session_event.proto               
 aiot-contract/src/test/java/com/aiot/contract/v1/SessionEventContractTest.java
 aiot-common/src/main/java/com/aiot/common/id/IdGenerator.java                       # 本地 UUIDv7
 aiot-common/src/main/java/com/aiot/common/model/IngressPriority.java                # 三级上行 Topic
-aiot-common/src/main/java/com/aiot/common/model/SessionKey.java                     # 隔离域 + Client ID
+aiot-common/src/main/java/com/aiot/common/model/SessionKey.java                     # 环境 + Client ID
 aiot-common/src/main/java/com/aiot/common/model/PartitionKeys.java                  # Kafka 分区键
 aiot-common/src/main/java/com/aiot/common/model/RawIngressEvent.java                # 不可变上行原帧事件
 aiot-common/src/test/java/com/aiot/common/id/IdGeneratorTest.java
@@ -451,11 +451,13 @@ package com.aiot.contract.v1;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SessionEventContractTest {
 
     @Test
     void keepsPublishedFieldNumbersAndEnumValuesStable() throws Exception {
+        assertTrue(SessionEvent.getDescriptor().isReservedNumber(4));
         assertEquals(6, SessionEvent.getDescriptor().findFieldByName("epoch").getNumber());
         assertEquals(12, SessionEvent.getDescriptor().findFieldByName("reason").getNumber());
         assertEquals(3, DisconnectReason.SUPERSEDED.getNumber());
@@ -501,7 +503,7 @@ message SessionEvent {
   bytes event_id = 1;            // UUIDv7，16 字节
   SessionEventType type = 2;
   string scope = 3;
-  string tenant_id = 4;
+  reserved 4;  // 旧草案移除的字段，禁止复用
   string endpoint_id = 5;
   int64 epoch = 6;               // 连接代次，平台按 (endpoint_id, epoch) 合并上线与下线
   string node_id = 7;
@@ -567,10 +569,10 @@ git commit -m "build: 建立 Maven 多模块骨架、版本矩阵与会话事件
   - `IdGenerator.nextUuidV7(): UUID`、`IdGenerator.toBytes(UUID): byte[]`（16 字节）、`IdGenerator.fromBytes(byte[]): UUID`。
   - `enum IngressPriority { CONTROL, TELEMETRY, HISTORY }`，`topicName()` 依次返回 `aiot.ingress.control.v1`、`aiot.ingress.telemetry.v1`、`aiot.ingress.history.v1`。
   - `record SessionKey(String scope, String clientId)`，`canonicalKey()` 返回 `scope:clientId`。
-  - `PartitionKeys.of(String scope, String tenantId, String endpointId): String`，返回 `scope:tenantId:endpointId`。
-  - `record RawIngressEvent(UUID eventId, String scope, String tenantId, String endpointId, long epoch, long rxSeq, IngressPriority priority, String mqttTopic, int qos, boolean dup, Integer packetId, Instant receivedAtUtc, byte[] payload)`，`partitionKey()` 委托 `PartitionKeys.of`。
+  - `PartitionKeys.of(String scope, String endpointId): String`，返回 `scope:endpointId`。
+  - `record RawIngressEvent(UUID eventId, String scope, String endpointId, long epoch, long rxSeq, IngressPriority priority, String mqttTopic, int qos, boolean dup, Integer packetId, Instant receivedAtUtc, byte[] payload)`，`partitionKey()` 委托 `PartitionKeys.of`。
 
-全局标识统一用本地生成的 UUIDv7。Kafka 分区键固定为「环境、租户、终端」，同一终端的上行与会话事件因此落在同一分区。
+全局标识统一用本地生成的 UUIDv7。Kafka 分区键固定为 `scope:endpointId`，与会话键一致。仅在同一 Topic、分区数不变且分区策略相同时，同一终端的记录落在同一分区。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -629,8 +631,9 @@ class ModelTest {
         RawIngressEvent first = event(UUID.randomUUID(), 1L);
         RawIngressEvent second = event(UUID.randomUUID(), 2L);
 
-        assertEquals("prod:tenant-a:tbox-017", first.partitionKey());
+        assertEquals("prod:tbox-017", first.partitionKey());
         assertEquals(first.partitionKey(), second.partitionKey());
+        assertNotEquals(first.partitionKey(), PartitionKeys.of("test", first.endpointId()));
     }
 
     @Test
@@ -642,7 +645,7 @@ class ModelTest {
 
     private static RawIngressEvent event(UUID eventId, long rxSeq) {
         return new RawIngressEvent(
-            eventId, "prod", "tenant-a", "tbox-017", 7L, rxSeq, IngressPriority.TELEMETRY,
+            eventId, "prod", "tbox-017", 7L, rxSeq, IngressPriority.TELEMETRY,
             "aiot/v1/prod/tbox-017/up/telemetry", 1, false, (int) rxSeq, Instant.now(), new byte[]{1}
         );
     }
@@ -748,9 +751,9 @@ public final class PartitionKeys {
 
     private PartitionKeys() {}
 
-    /** 同一终端的上行与会话事件必须落在同一分区，Key 只能由认证身份构成，不能含随机事件号。 */
-    public static String of(String scope, String tenantId, String endpointId) {
-        return scope + ":" + tenantId + ":" + endpointId;
+    /** 上行与会话事件使用相同的认证身份作键，不承诺跨 Topic 有序。 */
+    public static String of(String scope, String endpointId) {
+        return scope + ":" + endpointId;
     }
 }
 ```
@@ -767,7 +770,6 @@ import java.util.UUID;
 public record RawIngressEvent(
     UUID eventId,
     String scope,
-    String tenantId,
     String endpointId,
     long epoch,
     long rxSeq,
@@ -780,7 +782,7 @@ public record RawIngressEvent(
     byte[] payload
 ) {
     public String partitionKey() {
-        return PartitionKeys.of(scope, tenantId, endpointId);
+        return PartitionKeys.of(scope, endpointId);
     }
 }
 ```
@@ -813,7 +815,7 @@ git commit -m "feat(common): UUIDv7 标识、会话键与上行接入事件模�
 **Interfaces:**
 - Consumes: Task 1 的 `aiot-common/pom.xml`（已声明 `nimbus-jose-jwt`）。
 - Produces:
-  - `record DeviceClaims(String endpointId, String scope, String tenantId, String productRevision, long aclVersion, String jti, Instant expiresAt)`。`endpointId` 对应 JWT 的 `sub`。
+  - `record DeviceClaims(String endpointId, String scope, String productRevision, long aclVersion, String jti, Instant expiresAt)`。`endpointId` 对应 JWT 的 `sub`。
   - `DeviceJwtIssuer(String kid, ECPrivateKey privateKey)`，`issue(DeviceClaims): String`。Broker 的测试和后续的 `aiot-bootstrap` 用它签发。
   - `DeviceJwtVerifier`：`replaceKeys(Map<String, ECPublicKey> publicKeysByKid)`、`keyCount(): int`、`verify(String token, Instant now): DeviceClaims throws InvalidTokenException`。线程安全，验签不访问任何存储。
   - `InvalidTokenException.reason()`，取值 `MALFORMED`、`UNSUPPORTED_ALGORITHM`、`UNKNOWN_KEY`、`BAD_SIGNATURE`、`EXPIRED`、`MISSING_CLAIM`。
@@ -868,6 +870,7 @@ class DeviceJwtTest {
         DeviceClaims claims = claims(NOW.plusSeconds(3600));
         String token = new DeviceJwtIssuer("k1", (ECPrivateKey) current.getPrivate()).issue(claims);
 
+        assertFalse(SignedJWT.parse(token).getJWTClaimsSet().getClaims().containsKey("tenantId"));
         assertEquals(claims, verifier.verify(token, NOW));
     }
 
@@ -943,7 +946,7 @@ class DeviceJwtTest {
     }
 
     private static DeviceClaims claims(Instant expiresAt) {
-        return new DeviceClaims("tbox-017", "prod", "tenant-a", "tbox-m1-r3", 5L, "jti-0001", expiresAt);
+        return new DeviceClaims("tbox-017", "prod", "tbox-m1-r3", 5L, "jti-0001", expiresAt);
     }
 
     private static KeyPair newKeyPair() throws Exception {
@@ -975,7 +978,6 @@ import java.util.Objects;
 public record DeviceClaims(
     String endpointId,
     String scope,
-    String tenantId,
     String productRevision,
     long aclVersion,
     String jti,
@@ -984,7 +986,6 @@ public record DeviceClaims(
     public DeviceClaims {
         Objects.requireNonNull(endpointId, "endpointId");
         Objects.requireNonNull(scope, "scope");
-        Objects.requireNonNull(tenantId, "tenantId");
         Objects.requireNonNull(productRevision, "productRevision");
         Objects.requireNonNull(jti, "jti");
         Objects.requireNonNull(expiresAt, "expiresAt");
@@ -1097,7 +1098,6 @@ public final class DeviceJwtIssuer {
         JWTClaimsSet body = new JWTClaimsSet.Builder()
             .subject(claims.endpointId())
             .claim("scope", claims.scope())
-            .claim("tenantId", claims.tenantId())
             .claim("productRevision", claims.productRevision())
             .claim("aclVersion", claims.aclVersion())
             .jwtID(claims.jti())
@@ -1189,16 +1189,15 @@ public final class DeviceJwtVerifier {
         try {
             String endpointId = body.getSubject();
             String scope = body.getStringClaim("scope");
-            String tenantId = body.getStringClaim("tenantId");
             String productRevision = body.getStringClaim("productRevision");
             Long aclVersion = body.getLongClaim("aclVersion");
             String jti = body.getJWTID();
-            if (isBlank(endpointId) || isBlank(scope) || isBlank(tenantId)
+            if (isBlank(endpointId) || isBlank(scope)
                 || isBlank(productRevision) || aclVersion == null || isBlank(jti)) {
                 throw new InvalidTokenException(Reason.MISSING_CLAIM);
             }
             return new DeviceClaims(
-                endpointId, scope, tenantId, productRevision, aclVersion, jti, body.getExpirationTime().toInstant()
+                endpointId, scope, productRevision, aclVersion, jti, body.getExpirationTime().toInstant()
             );
         } catch (ParseException e) {
             throw new InvalidTokenException(Reason.MISSING_CLAIM);
@@ -1444,9 +1443,9 @@ git commit -m "feat(broker): 上行按 Topic 分级与按 rxSeq 有序放行 PUB
   - `interface IngressPublisher`：`CompletableFuture<PublishReceipt> publish(RawIngressEvent event)`，`record PublishReceipt(String topic, int partition, long offset)`。Future 成功才代表 Kafka 已明确写入。
   - `interface SessionEventPublisher`：`CompletableFuture<Void> publish(SessionEvent event)`。
   - `KafkaIngressPublisher implements IngressPublisher, SessionEventPublisher, AutoCloseable`：`KafkaIngressPublisher(String bootstrapServers, int maxInFlight)`、`inFlight(): int`、`close()`；常量 `KIND_UPLINK = "uplink"`、`KIND_SESSION = "session"`。
-  - Kafka 记录格式：键为 `scope:tenantId:endpointId`；记录头 `kind` 区分上行（值为原始载荷，另带 `eventId`、`mqttTopic`、`epoch`、`rxSeq`、`qos`）与会话事件（值为 `SessionEvent` 的 Protobuf 字节，另带 `eventId`，固定写入 `aiot.ingress.control.v1`）。
+  - Kafka 记录格式：键为 `scope:endpointId`；记录头 `kind` 区分上行（值为原始载荷，另带 `eventId`、`mqttTopic`、`epoch`、`rxSeq`、`qos`）与会话事件（值为 `SessionEvent` 的 Protobuf 字节，另带 `eventId`，固定写入 `aiot.ingress.control.v1`）。
 
-生产者固定 `acks=all` 与幂等。`send()` 可能在取元数据时阻塞，所以统一交给一条提交线程，调用方（Actor）永不阻塞，单线程提交也保住了同一终端的顺序。上行受全节点在途条数预算约束，超出立即失败；会话事件每条连接至多两条，不占预算，积压时也不会丢下线事件。
+生产者固定 `acks=all` 与幂等。`send()` 可能在取元数据时阻塞，所以统一交给一条提交线程，调用方（Actor）永不阻塞，单线程保持同一终端的提交顺序，不保证跨 Topic 的消费顺序。上行受全节点在途条数预算约束，超出立即失败；会话事件每条连接至多两条，不占预算，积压时也不会丢下线事件。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -1517,7 +1516,7 @@ class KafkaIngressPublisherTest {
 
         ProducerRecord<String, byte[]> record = producer.history().getFirst();
         assertEquals("aiot.ingress.telemetry.v1", record.topic());
-        assertEquals("prod:tenant-a:tbox-01", record.key());
+        assertEquals("prod:tbox-01", record.key());
         assertArrayEquals(event.payload(), record.value());
         assertEquals("uplink", headerText(record, "kind"));
         assertEquals(event.eventId(), IdGenerator.fromBytes(record.headers().lastHeader("eventId").value()));
@@ -1548,7 +1547,6 @@ class KafkaIngressPublisherTest {
             .setEventId(ByteString.copyFrom(IdGenerator.toBytes(IdGenerator.nextUuidV7())))
             .setType(SessionEventType.OFFLINE)
             .setScope("prod")
-            .setTenantId("tenant-a")
             .setEndpointId("tbox-01")
             .setEpoch(17L)
             .setOccurredAtMs(1_797_000_000_000L)
@@ -1566,7 +1564,7 @@ class KafkaIngressPublisherTest {
 
         ProducerRecord<String, byte[]> record = producer.history().getLast();
         assertEquals("aiot.ingress.control.v1", record.topic());
-        assertEquals("prod:tenant-a:tbox-01", record.key());
+        assertEquals("prod:tbox-01", record.key());
         assertEquals("session", headerText(record, "kind"));
         assertEquals(offline, SessionEvent.parseFrom(record.value()));
     }
@@ -1591,7 +1589,6 @@ class KafkaIngressPublisherTest {
         return new RawIngressEvent(
             IdGenerator.nextUuidV7(),
             "prod",
-            "tenant-a",
             "tbox-01",
             17L,
             rxSeq,
@@ -1753,7 +1750,7 @@ public final class KafkaIngressPublisher implements IngressPublisher, SessionEve
             IngressPriority.CONTROL.topicName(),
             null,
             event.getOccurredAtMs(),
-            PartitionKeys.of(event.getScope(), event.getTenantId(), event.getEndpointId()),
+            PartitionKeys.of(event.getScope(), event.getEndpointId()),
             event.toByteArray(),
             List.of(
                 header("kind", KIND_SESSION),
@@ -2308,7 +2305,7 @@ class ClusterSyncTest {
         redis.hset("aiot:jwt:keys", "broken", "not-a-key");
         DeviceJwtVerifier verifier = new DeviceJwtVerifier();
         JwtKeyRefresher refresher = new JwtKeyRefresher(connection.async(), verifier);
-        DeviceClaims claims = new DeviceClaims("tbox-017", "prod", "tenant-a", "tbox-m1-r3", 1L, "jti-1", NOW.plusSeconds(60));
+        DeviceClaims claims = new DeviceClaims("tbox-017", "prod", "tbox-m1-r3", 1L, "jti-1", NOW.plusSeconds(60));
         String token = new DeviceJwtIssuer("k1", (ECPrivateKey) keyPair.getPrivate()).issue(claims);
 
         assertEquals(1, await(refresher.refresh()));
@@ -2522,7 +2519,7 @@ git commit -m "feat(broker): 节点级心跳、吊销名单与 JWT 公钥的内�
 **Interfaces:**
 - Consumes: `OrderedAckTracker`、`IngressTopicClassifier`（Task 4）；`IngressPublisher`、`SessionEventPublisher`（Task 5）；`SessionDirectory`、`NodeIdentity`（Task 6）；`SessionEvent`、`DisconnectReason`（Task 1）；`RawIngressEvent`、`SessionKey`、`IdGenerator`（Task 2）。
 - Produces:
-  - `record SessionContext(SessionKey sessionKey, String tenantId, String endpointId, long epoch, String remoteAddress, int keepAliveSeconds)`。
+  - `record SessionContext(SessionKey sessionKey, String endpointId, long epoch, String remoteAddress, int keepAliveSeconds)`。
   - `record SessionServices(IngressPublisher ingress, SessionEventPublisher events, SessionDirectory directory, NodeIdentity node, int maxInFlightPerSession)`。
   - `SessionActor.create(SessionContext, SessionServices, OutboundFrameSink): Behavior<SessionActor.Command>`。命令：`InboundPublish(long epoch, String topic, int qos, boolean dup, Integer packetId, byte[] payload)`、`PersistSucceeded(long epoch, long rxSeq)`、`PersistFailed(long epoch, long rxSeq, Throwable cause)`、`DisconnectRequested(long epoch, DisconnectReason reason)`。
   - `interface SessionActor.OutboundFrameSink`：`void sendPubAck(long epoch, int packetId)`、`void closeConnection(long epoch, DisconnectReason reason)`。实现方必须是非阻塞的。
@@ -2565,7 +2562,7 @@ public final class SessionTestKit {
     private SessionTestKit() {}
 
     public static SessionContext context(String clientId, long epoch) {
-        return new SessionContext(new SessionKey("prod", clientId), "tenant-a", clientId, epoch, "10.0.0.8:50123", 60);
+        return new SessionContext(new SessionKey("prod", clientId), clientId, epoch, "10.0.0.8:50123", 60);
     }
 
     /** 上行写入由测试逐条决定成功或失败。 */
@@ -2734,7 +2731,7 @@ class SessionActorTest {
 
         assertEquals(IngressPriority.TELEMETRY, first.event().priority());
         assertEquals(IngressPriority.CONTROL, second.event().priority());
-        assertEquals("tenant-a", first.event().tenantId());
+        assertEquals("prod", first.event().scope());
         assertEquals(EPOCH, first.event().epoch());
 
         // 第二条先被 Kafka 确认，不能跳号回 PUBACK
@@ -2762,7 +2759,7 @@ class SessionActorTest {
         assertEquals(SessionEventType.ONLINE, online.getType());
         assertEquals("tbox-01", online.getEndpointId());
         assertEquals("prod", online.getScope());
-        assertEquals("tenant-a", online.getTenantId());
+        assertEquals("prod", online.getScope());
         assertEquals(EPOCH, online.getEpoch());
         assertEquals("broker-test", online.getNodeId());
         assertEquals("boot-1", online.getBootId());
@@ -2968,7 +2965,6 @@ import com.aiot.common.model.SessionKey;
 /** 一条已通过鉴权并取得连接代次的连接。身份字段全部来自 JWT，不来自载荷。 */
 public record SessionContext(
     SessionKey sessionKey,
-    String tenantId,
     String endpointId,
     long epoch,
     String remoteAddress,
@@ -3117,7 +3113,6 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
         RawIngressEvent event = new RawIngressEvent(
             IdGenerator.nextUuidV7(),
             session.sessionKey().scope(),
-            session.tenantId(),
             session.endpointId(),
             session.epoch(),
             rxSeq,
@@ -3194,7 +3189,6 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
             .setEventId(ByteString.copyFrom(IdGenerator.toBytes(IdGenerator.nextUuidV7())))
             .setType(type)
             .setScope(session.sessionKey().scope())
-            .setTenantId(session.tenantId())
             .setEndpointId(session.endpointId())
             .setEpoch(session.epoch())
             .setNodeId(services.node().nodeId())
@@ -3389,7 +3383,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class TopicAclTest {
 
     private final TopicAcl acl = new TopicAcl(
-        new DeviceClaims("tbox-017", "prod", "tenant-a", "tbox-m1-r3", 1L, "jti-1", Instant.MAX)
+        new DeviceClaims("tbox-017", "prod", "tbox-m1-r3", 1L, "jti-1", Instant.MAX)
     );
 
     @Test
@@ -3894,7 +3888,7 @@ class MqttBrokerTest {
             RawIngressEvent uplink = ingress.take();
             assertEquals(IngressPriority.CONTROL, uplink.priority());
             assertEquals("prod", uplink.scope());
-            assertEquals("tenant-a", uplink.tenantId());
+            assertEquals("prod:tbox-017", uplink.partitionKey());
             assertEquals("tbox-017", uplink.endpointId());
             assertEquals(1001L, uplink.epoch());
             assertArrayEquals(frame, uplink.payload());
@@ -4167,7 +4161,7 @@ class MqttBrokerTest {
     }
 
     private static DeviceClaims claims(String endpointId, Instant expiresAt) {
-        return new DeviceClaims(endpointId, "prod", "tenant-a", "tbox-m1-r3", 1L, "jti-" + endpointId, expiresAt);
+        return new DeviceClaims(endpointId, "prod", "tbox-m1-r3", 1L, "jti-" + endpointId, expiresAt);
     }
 }
 ```
@@ -4452,7 +4446,7 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
 
         // 纯非阻塞 tell 给 SessionSupervisor，避免在 Netty EventLoop 中同步创建 Actor
         services.supervisor().tell(new SessionSupervisor.OpenSession(
-            new SessionContext(sessionKey, claims.tenantId(), claims.endpointId(), epoch, formatRemoteAddress(ch.remoteAddress()), keepAlive),
+            new SessionContext(sessionKey, claims.endpointId(), epoch, formatRemoteAddress(ch.remoteAddress()), keepAlive),
             new ChannelSink(ch, epoch)
         ));
 
@@ -4853,7 +4847,7 @@ class BrokerApplicationTest {
         String bootId = redis.get("aiot:node:broker-it:hb");
 
         String jwt = issuer.issue(new DeviceClaims(
-            "tbox-017", "prod", "tenant-a", "tbox-m1-r3", 1L, "jti-1", Instant.now().plusSeconds(600)
+            "tbox-017", "prod", "tbox-m1-r3", 1L, "jti-1", Instant.now().plusSeconds(600)
         ));
         byte[] frame = {0x23, 0x23, 0x02, (byte) 0xFE};
         long epoch;
@@ -4878,19 +4872,19 @@ class BrokerApplicationTest {
             assertTrue(client.awaitClosedByServer());
         }
 
-        List<ConsumerRecord<String, byte[]>> telemetry = consume("aiot.ingress.telemetry.v1", "prod:tenant-a:tbox-017", 1);
+        List<ConsumerRecord<String, byte[]>> telemetry = consume("aiot.ingress.telemetry.v1", "prod:tbox-017", 1);
         ConsumerRecord<String, byte[]> uplink = telemetry.getFirst();
-        assertEquals("prod:tenant-a:tbox-017", uplink.key());
+        assertEquals("prod:tbox-017", uplink.key());
         assertArrayEquals(frame, uplink.value());
         assertEquals("uplink", header(uplink, "kind"));
         assertEquals("aiot/v1/prod/tbox-017/up/telemetry", header(uplink, "mqttTopic"));
         assertEquals(Long.toString(epoch), header(uplink, "epoch"));
 
-        List<ConsumerRecord<String, byte[]>> control = consume("aiot.ingress.control.v1", "prod:tenant-a:tbox-017", 2);
+        List<ConsumerRecord<String, byte[]>> control = consume("aiot.ingress.control.v1", "prod:tbox-017", 2);
         SessionEvent online = SessionEvent.parseFrom(control.get(0).value());
         SessionEvent offline = SessionEvent.parseFrom(control.get(1).value());
         assertEquals("session", header(control.get(0), "kind"));
-        assertEquals("prod:tenant-a:tbox-017", control.get(0).key());
+        assertEquals("prod:tbox-017", control.get(0).key());
         assertEquals(SessionEventType.ONLINE, online.getType());
         assertEquals(epoch, online.getEpoch());
         assertEquals("broker-it", online.getNodeId());
@@ -4907,7 +4901,7 @@ class BrokerApplicationTest {
         BrokerRuntime second = new BrokerRuntime(properties("broker-it-2", false));
         second.start();
         String jwt = issuer.issue(new DeviceClaims(
-            "tbox-018", "prod", "tenant-a", "tbox-m1-r3", 1L, "jti-2", Instant.now().plusSeconds(600)
+            "tbox-018", "prod", "tbox-m1-r3", 1L, "jti-2", Instant.now().plusSeconds(600)
         ));
 
         try (MqttTestClient client = new MqttTestClient(second.mqttPort())) {
@@ -4923,7 +4917,7 @@ class BrokerApplicationTest {
             assertTrue(client.awaitClosedByServer());
         }
 
-        List<ConsumerRecord<String, byte[]>> control = consume("aiot.ingress.control.v1", "prod:tenant-a:tbox-018", 2);
+        List<ConsumerRecord<String, byte[]>> control = consume("aiot.ingress.control.v1", "prod:tbox-018", 2);
         SessionEvent offline = SessionEvent.parseFrom(control.get(1).value());
         assertEquals(SessionEventType.OFFLINE, offline.getType());
         assertEquals(DisconnectReason.BROKER_SHUTDOWN, offline.getReason());
@@ -5417,7 +5411,7 @@ redis-cli ZREMRANGEBYSCORE aiot:jwt:revoked -inf "$(date +%s%3N)"
 
 ## 5. Kafka 记录
 
-记录键为 `scope:tenantId:endpointId`，同一终端的上行与会话事件落在同一分区内有序。
+记录键为 `scope:endpointId`，只保证同一 Topic 内同一分区的日志顺序，不保证跨 Topic 有序。
 
 | 记录头 `kind` | Topic | 记录值 | 其他记录头 |
 | --- | --- | --- | --- |
