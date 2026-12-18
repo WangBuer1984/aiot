@@ -4343,6 +4343,7 @@ class ConnectionFlowTest {
     private final IngressBudget budget = new IngressBudget(3, Duration.ofSeconds(2), limits, limits, limits);
     private final EmbeddedChannel channel = new EmbeddedChannel();
     private SessionActor.OutboundFrameSink sink;
+    private DeviceJwtVerifier verifier;
     private String token;
 
     @BeforeEach
@@ -4350,13 +4351,12 @@ class ConnectionFlowTest {
         var generator = KeyPairGenerator.getInstance("EC");
         generator.initialize(new ECGenParameterSpec("secp256r1"));
         var pair = generator.generateKeyPair();
-        var verifier = new DeviceJwtVerifier();
+        verifier = new DeviceJwtVerifier();
         verifier.replaceKeys(Map.of("key", (ECPublicKey) pair.getPublic()));
         token = new DeviceJwtIssuer("key", (ECPrivateKey) pair.getPrivate()).issue(
             new DeviceClaims("box", "prod", "p", "v", 1, "jti", Instant.now().plusSeconds(120)));
         var services = new ConnectionServices(BrokerNettyConfig.defaults("localhost", 0), verifier,
-            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(),
-            () -> CompletableFuture.completedFuture(true), budget);
+            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(), budget);
         channel.pipeline().addLast("idleHandler", new IdleStateHandler(10, 0, 0));
         channel.pipeline().addLast(new MqttConnectionHandler(services));
     }
@@ -6317,7 +6317,7 @@ class BrokerApplicationTest {
         return new BrokerProperties(
             nodeId, "127.0.0.1", 0, tlsEnabled, "", "",
             "redis://" + VALKEY.getHost() + ":" + VALKEY.getMappedPort(6379), Duration.ofSeconds(2),
-            KAFKA.getBootstrapServers(), 1000, 10000, 131072, 30, 300, 64,
+            KAFKA.getBootstrapServers(), 1000, 131072, 30, 300, 64,
             Duration.ofSeconds(5), Duration.ofSeconds(15), Duration.ofSeconds(2)
         );
     }
@@ -6595,7 +6595,6 @@ public class BrokerRuntime implements SmartLifecycle {
         }
         if (server != null) {
             server.close();
-        }
         }
         if (publisher != null) {
             try {
@@ -6894,7 +6893,7 @@ redis-cli HGETALL aiot:session:prod:tbox-017
 
 Run: `mvn test`
 
-Expected: PASS，公共模块 12 个、契约模块 1 个、Broker 模块 92 个；无失败、跳过或 `LEAK:`，构建结果 `BUILD SUCCESS`。
+Expected: PASS，公共模块 12 个、契约模块 1 个、Broker 模块 85 个；无失败、跳过或 `LEAK:`，构建结果 `BUILD SUCCESS`。
 
 - [ ] **Step 3: 核对暂存范围并提交**
 
