@@ -2759,7 +2759,6 @@ class SessionActorTest {
         assertEquals(SessionEventType.ONLINE, online.getType());
         assertEquals("tbox-01", online.getEndpointId());
         assertEquals("prod", online.getScope());
-        assertEquals("prod", online.getScope());
         assertEquals(EPOCH, online.getEpoch());
         assertEquals("broker-test", online.getNodeId());
         assertEquals("boot-1", online.getBootId());
