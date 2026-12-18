@@ -65,11 +65,12 @@ flowchart LR
 
 ### 4. 平台基座与上行
 
-规格 2.3、3.3、4 节，5.2 节第 6 条，8.3 节的连接记录。
+规格 2.3、3.3、4 节，5.2 节第 6 条，7.1 节的顺序边界，8.3 节的连接记录。
 
 - `aiot-platform` 骨架：`aiot-protocol`、`aiot-core`、`aiot-router`、`aiot-openapi` 四个进程内模块。
 - 产品与设备档案、不可变的 `productRevision`，产品模板快照发布到 Redis。
 - 三级接入 Topic 的独立消费池；协议插件接口（`decode`、`encode`、`extractCorrelation`）、帧长上限、流式有界解压、死信 Topic。
+- 遥测处理不依赖 `ONLINE` 事件已入库。验收时延迟消费 `control`，先处理同一连接的首条 `telemetry`，确认有效遥测可正常解码并写入对外 Topic；恢复 `control` 消费后，确认连接记录正常合并，不重复发送该条遥测。
 - 两种载荷格式：产品模板声明载荷格式与厂商帧的线路编码（原始字节或 HEX 文本）；两个演示协议插件的上行解码（见下）。
 - 解码结果写入按产品划分的对外 Topic，在线状态和回执分别使用共享 Topic。管理员按应用配置 Topic 与消费组 ACL，不按租户拆分。
 - 会话事件合并成连接记录，节点心跳过期后补发离线事件，`GET /v1/devices/{id}/connections`。
