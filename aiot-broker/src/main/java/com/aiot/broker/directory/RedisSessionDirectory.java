@@ -9,6 +9,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Map;
+import java.util.Optional;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -96,6 +98,24 @@ public final class RedisSessionDirectory implements SessionDirectory {
                 remove(attempt, true);
             }
         }).toCompletableFuture().minimalCompletionStage();
+    }
+
+    @Override
+    public CompletionStage<Optional<SessionOwner>> lookup(SessionKey key) {
+        return redis.hgetall(RedisKeys.session(key)).thenApply(fields -> {
+            String node = fields.get("node");
+            String boot = fields.get("boot");
+            String connectionId = fields.get("connectionId");
+            String epoch = fields.get("epoch");
+            if (node == null || boot == null || connectionId == null || epoch == null) {
+                return Optional.<SessionOwner>empty();
+            }
+            try {
+                return Optional.of(new SessionOwner(node, boot, UUID.fromString(connectionId), Long.parseLong(epoch)));
+            } catch (IllegalArgumentException e) {
+                return Optional.<SessionOwner>empty();
+            }
+        });
     }
 
     @Override

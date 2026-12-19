@@ -3,6 +3,7 @@ package com.aiot.broker.directory;
 
 import com.aiot.common.model.SessionKey;
 
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 
@@ -14,6 +15,11 @@ public interface SessionDirectory {
 
     /** 仅 nodeId、bootId、epoch、connectionId 全部匹配才清除归属。 */
     CompletionStage<Boolean> unregister(SessionKey key, long epoch, UUID connectionId);
+
+    /** 读取目录当前归属；目录缺失或字段不全时返回空。 */
+    CompletionStage<Optional<SessionOwner>> lookup(SessionKey key);
+
+    record SessionOwner(String nodeId, String bootId, UUID connectionId, long epoch) {}
 
     /** previousNodeId 为空串表示建连前目录中没有归属。 */
     record Registration(

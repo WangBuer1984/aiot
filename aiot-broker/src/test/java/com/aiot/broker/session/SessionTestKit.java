@@ -128,6 +128,11 @@ public final class SessionTestKit {
         }
 
         @Override
+        public CompletionStage<java.util.Optional<SessionOwner>> lookup(SessionKey key) {
+            return CompletableFuture.completedFuture(java.util.Optional.empty());
+        }
+
+        @Override
         public CompletionStage<Boolean> unregister(SessionKey key, long epoch, UUID connectionId) {
             unregisteredIds.add(connectionId);
             unregistered.add(key.canonicalKey() + "@" + epoch);
