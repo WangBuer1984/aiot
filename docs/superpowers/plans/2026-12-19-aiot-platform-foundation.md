@@ -6,7 +6,7 @@
 
 **Architecture:** `aiot-platform` 是一个 Spring Boot 无状态制品，进程内分 `protocol`、`core`、`router`、`openapi` 四块。三级接入 Topic 各自独立消费池；每条 Kafka 记录带 `productId`/`productRevision`，平台按记录头选择不可变的产品修订快照解码，不按当前版本猜。解码结果经 `aiot-router` 写入 `aiot.uplink.{product}.v1`；会话事件按 `eventId` 去重、按 `connectionId` 合并为连接记录。PostgreSQL 只存控制面元数据与历史，Broker 不连接。
 
-**Tech Stack:** Java 25、Maven 3.9+、Spring Boot 4.0.10（Web、JDBC、Actuator）、PostgreSQL 16、Flyway、Kafka 客户端 4.4.0、Lettuce、Protobuf 4.37.0、Testcontainers。
+**Tech Stack:** Java 25、Maven 3.9+、Spring Boot 4.0.10（Web、Actuator）、MyBatis-Plus 3.5.3（XML mapper 位于 `resources/mapper/`）、PostgreSQL 16、Flyway、Kafka 客户端 4.4.0、Lettuce、Protobuf 4.37.0、Testcontainers。
 
 **Spec:** `docs/superpowers/specs/2026-12-17-aiot-architecture-design.md`（2.3、3.3、4、5.2 第 6 条、7.1、8.3）
 
@@ -22,6 +22,7 @@
 - 帧长上限、流式有界解压、死信 Topic 是硬性护栏；解码结果使用紧凑基本类型数组，不逐点创建对象。
 - 对外 Topic 固定为 `aiot.uplink.{product}.v1`、`aiot.presence.v1`、`aiot.receipts.v1`；不提供动态订阅或字段投影。
 - 指标只用低基数标签，禁止 `endpointId` 作为标签。
+- 生产数据访问统一使用 MyBatis-Plus 3.5.3，Mapper 接口加 `src/main/resources/mapper/*.xml`；不新增 `JdbcTemplate` 生产代码。测试夹具也优先使用 Mapper。
 
 ## Review Focus
 
@@ -42,7 +43,7 @@
 | `aiot-platform/src/main/java/com/aiot/platform/PlatformApplication.java` | 启动类 |
 | `com/aiot/platform/config/PlatformProperties.java` | Kafka、Redis、消费池、护栏 |
 | `com/aiot/platform/core/ProductRevision.java` | 不可变产品修订快照 |
-| `com/aiot/platform/core/ProductRevisionRepository.java` | JDBC 查询 |
+| `com/aiot/platform/core/ProductRevisionMapper.java` + `resources/mapper/ProductRevisionMapper.xml` | MyBatis-Plus 查询 |
 | `com/aiot/platform/core/ProductSnapshotPublisher.java` | Redis 快照发布 |
 | `com/aiot/platform/protocol/ProtocolPlugin.java` | 插件接口 |
 | `com/aiot/platform/protocol/DecodedBatch.java` | 紧凑解码批次 |
@@ -54,7 +55,7 @@
 | `com/aiot/platform/consumer/UplinkConsumer.java` | 三级消费池 |
 | `com/aiot/platform/router/ExternalTopicRouter.java` | 对外 Topic 写出 |
 | `com/aiot/platform/core/SessionEventConsumer.java` | 连接记录合并 |
-| `com/aiot/platform/core/ConnectionRecordRepository.java` | 连接记录 JDBC |
+| `com/aiot/platform/core/ConnectionRecordMapper.java` + `resources/mapper/ConnectionRecordMapper.xml` | 连接记录 Mapper |
 | `com/aiot/platform/core/NodeHeartbeatMonitor.java` | 心跳过期估计离线与对账 |
 | `com/aiot/platform/openapi/ConnectionController.java` | `GET /v1/devices/{id}/connections` |
 
@@ -69,6 +70,7 @@
 - Modify: `pom.xml`（增加 `aiot-db`、`aiot-platform` 模块）
 - Modify: `aiot-bootstrap/pom.xml`（依赖 `aiot-db`，删除自己的迁移文件）
 - Test: `aiot-platform/src/test/java/com/aiot/platform/MigrationTest.java`
+- Test: `aiot-platform/src/test/java/com/aiot/platform/SchemaMapper.java` + `aiot-platform/src/test/resources/mapper/SchemaMapper.xml`（只读 `information_schema`）
 
 **Interfaces:**
 - Produces 表：`product(product_id PK, name, created_at)`、`product_revision(product_id, revision, payload_format, wire_encoding, frame_max_bytes, plugin_id, matrix_json JSONB, mapping_json JSONB, status, created_at, PK(product_id,revision))`、`connection_record(scope, endpoint_id, connection_id, node_id, boot_id, epoch, connected_at, disconnected_at, disconnect_reason, estimated, PK(endpoint_id,connection_id))`、`session_event_seen(event_id PK, endpoint_id, connection_id, seen_at)`。
@@ -82,7 +84,6 @@ package com.aiot.platform;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -105,14 +106,12 @@ class MigrationTest {
         registry.add("spring.datasource.password", POSTGRES::getPassword);
     }
 
-    @Autowired JdbcTemplate jdbc;
+    @Autowired SchemaMapper schema;
 
     @Test
     void createsProductAndConnectionSchema() {
-        Integer tables = jdbc.queryForObject(
-            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name IN ('product','product_revision','connection_record','session_event_seen')",
-            Integer.class);
-        assertEquals(4, tables);
+        assertEquals(4, schema.countTables(
+            java.util.List.of("product", "product_revision", "connection_record", "session_event_seen")));
     }
 }
 ```
@@ -126,6 +125,27 @@ Expected: FAIL，模块或迁移不存在。
 - [ ] **Step 3: 建模块与迁移**
 
 根 `pom.xml` 增加 `aiot-db`、`aiot-platform` 模块。`aiot-db` 只包含 `src/main/resources/db/migration`，无 Java 代码；`aiot-bootstrap` 与 `aiot-platform` 依赖它，Flyway 扫描 `classpath:db/migration`。把 `aiot-bootstrap` 里的 `V1__device.sql` 移到 `aiot-db`。
+
+`aiot-platform/pom.xml` 增加：
+
+```xml
+<dependency>
+    <groupId>com.baomidou</groupId>
+    <artifactId>mybatis-plus-boot-starter</artifactId>
+    <version>3.5.3</version>
+</dependency>
+```
+
+`application.yml` 增加：
+
+```yaml
+mybatis-plus:
+  mapper-locations: classpath:mapper/*.xml
+  configuration:
+    map-underscore-to-camel-case: true
+```
+
+Task 1 的迁移测试会顺带验证 MyBatis-Plus 与 Spring Boot 4 的兼容性；若 3.5.3 的 Boot 自动配置不可用，执行者应记录裁决并改用本地可用的 `mybatis-plus-spring-boot3-starter:3.5.16`，保留同一套 XML mapper。
 
 `V2__product_connection.sql` 使用上面的表定义；`matrix_json`/`mapping_json` 为 `JSONB`。
 
@@ -148,14 +168,15 @@ git commit -m "build: 共享迁移、产品修订与连接记录表"
 
 **Files:**
 - Create: `com/aiot/platform/core/ProductRevision.java`
-- Create: `com/aiot/platform/core/ProductRevisionRepository.java`
+- Create: `com/aiot/platform/core/ProductRevisionMapper.java`
+- Create: `aiot-platform/src/main/resources/mapper/ProductRevisionMapper.xml`
 - Create: `com/aiot/platform/core/ProductSnapshotPublisher.java`
 - Test: `aiot-platform/src/test/java/com/aiot/platform/core/ProductRevisionTest.java`
 
 **Interfaces:**
 - Produces:
   - `record ProductRevision(String productId, String revision, PayloadFormat format, WireEncoding wireEncoding, int frameMaxBytes, String pluginId, String matrixJson, String mappingJson)`；`enum PayloadFormat { VENDOR_FRAME, PROTOBUF }`、`enum WireEncoding { RAW_BYTES, HEX_TEXT }`。
-  - `Optional<ProductRevision> ProductRevisionRepository.find(String productId, String revision)`。
+  - `Optional<ProductRevision> ProductRevisionMapper.find(@Param("productId") String productId, @Param("revision") String revision)`，SQL 在 `ProductRevisionMapper.xml`；`void insertForTest(...)` 只在该 XML 中用于测试夹具。
   - `CompletionStage<Boolean> ProductSnapshotPublisher.publish(ProductRevision)`：`HSET aiot:product:{productId} {revision} {json}`。
 
 - [ ] **Step 1: 写失败测试**
@@ -167,7 +188,6 @@ package com.aiot.platform.core;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -190,17 +210,11 @@ class ProductRevisionTest {
         registry.add("spring.datasource.password", POSTGRES::getPassword);
     }
 
-    @Autowired JdbcTemplate jdbc;
-    @Autowired ProductRevisionRepository revisions;
+    @Autowired ProductRevisionMapper revisions;
 
     @Test
     void readsImmutableRevisionSnapshot() {
-        jdbc.update("INSERT INTO product(product_id, name) VALUES ('tbox-m1','T-Box M1')");
-        jdbc.update("""
-            INSERT INTO product_revision(product_id, revision, payload_format, wire_encoding, frame_max_bytes,
-              plugin_id, matrix_json, mapping_json, status)
-            VALUES ('tbox-m1','r3','VENDOR_FRAME','HEX_TEXT',16384,'demo-hex','{}','{}','RELEASED')
-            """);
+        revisions.insertForTest("tbox-m1", "T-Box M1", "r3", "VENDOR_FRAME", "HEX_TEXT", 16384, "demo-hex");
 
         ProductRevision revision = revisions.find("tbox-m1", "r3").orElseThrow();
         assertEquals(ProductRevision.PayloadFormat.VENDOR_FRAME, revision.format());
@@ -219,7 +233,7 @@ Expected: FAIL，类型不存在。
 
 - [ ] **Step 3: 实现快照读取与发布**
 
-`ProductRevisionRepository` 用 `DataClassRowMapper`，枚举列按 `valueOf` 映射。`ProductSnapshotPublisher` 把快照序列化为 JSON（`Jackson` 或手写稳定字段）写入 Redis Hash `aiot:product:{productId}`，字段为 `revision`；序列化内容只包含解码需要的字段。
+`ProductRevisionMapper` 接口 + `ProductRevisionMapper.xml`；`resultMap` 把 `payload_format`/`wire_encoding` 映射为枚举，不写动态 SQL。`ProductSnapshotPublisher` 把快照序列化为 JSON（`Jackson` 或手写稳定字段）写入 Redis Hash `aiot:product:{productId}`，字段为 `revision`；序列化内容只包含解码需要的字段。
 
 - [ ] **Step 4: 运行测试，确认通过**
 
@@ -513,14 +527,17 @@ git commit -m "feat: 三级上行消费池与对外 Topic"
 
 **Files:**
 - Create: `com/aiot/platform/core/SessionEventConsumer.java`
-- Create: `com/aiot/platform/core/ConnectionRecordRepository.java`
+- Create: `com/aiot/platform/core/ConnectionRecordMapper.java`
+- Create: `com/aiot/platform/core/SessionEventSeenMapper.java`
+- Create: `aiot-platform/src/main/resources/mapper/ConnectionRecordMapper.xml`
+- Create: `aiot-platform/src/main/resources/mapper/SessionEventSeenMapper.xml`
 - Create: `com/aiot/platform/core/NodeHeartbeatMonitor.java`
 - Create: `com/aiot/platform/openapi/ConnectionController.java`
 - Test: `aiot-platform/src/test/java/com/aiot/platform/core/SessionEventMergeTest.java`
 
 **Interfaces:**
 - 会话事件来自 `aiot.ingress.control.v1`，`kind=session`，值为 `SessionEvent`。
-- `ConnectionRecordRepository.merge(SessionEvent)`：按 `eventId` 去重，按 `connectionId` 合并；离线先到时先占位，真实时间优先于估计时间。
+- `ConnectionRecordMapper.merge(SessionEvent)`：XML 中实现 `INSERT ... ON CONFLICT`，按 `eventId` 去重、按 `connectionId` 合并；离线先到时先占位，真实时间优先于估计时间。`SessionEventSeenMapper` 负责 `session_event_seen` 去重。
 - `NodeHeartbeatMonitor.sweep()`：扫描 Redis `aiot:node:{nodeId}:hb`，心跳缺失的节点/启动实例把未闭合连接标记为 `estimated=true` 并在心跳过期时间关闭。
 - `GET /v1/devices/{id}/connections` 倒序返回连接记录。
 
@@ -542,7 +559,7 @@ Expected: FAIL，类型不存在。
 
 - [ ] **Step 3: 实现合并、对账与查询**
 
-`merge` 用 `INSERT ... ON CONFLICT (event_id) DO NOTHING` 去重；`connection_record` 按 `(endpoint_id, connection_id)` upsert，离线先到写占位，ONLINE 后到更新 connected_at；真实 OFFLINE 覆盖 estimated；`estimated` 先到不覆盖真实。`NodeHeartbeatMonitor` 按 `syncInterval` 调度。控制器只读 PostgreSQL。
+`ConnectionRecordMapper.xml` 用 `INSERT ... ON CONFLICT` upsert，`session_event_seen` 用主键冲突去重；`ONLINE` 后到更新 connected_at，真实 OFFLINE 覆盖 estimated，`estimated` 先到不覆盖真实。`NodeHeartbeatMonitor` 按 `syncInterval` 调度。控制器只通过 Mapper 读 PostgreSQL。
 
 - [ ] **Step 4: 运行测试，确认通过**
 
@@ -582,7 +599,7 @@ Expected: FAIL，行为未实现。
 
 - [ ] **Step 3: 实现版本绑定与死信**
 
-消费者只读记录头版本；`ProductRevisionRepository.find` 为空时写死信 `reason=UNKNOWN_REVISION`；解码异常写 `reason=DECODE_FAILED`；帧护栏异常写 `FRAME_REJECTED`。成功写出后才提交偏移。
+消费者只读记录头版本；`ProductRevisionMapper.find` 为空时写死信 `reason=UNKNOWN_REVISION`；解码异常写 `reason=DECODE_FAILED`；帧护栏异常写 `FRAME_REJECTED`。成功写出后才提交偏移。
 
 - [ ] **Step 4: 运行测试，确认通过**
 
