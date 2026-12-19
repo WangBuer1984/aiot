@@ -61,7 +61,7 @@ openssl pkey -in bootstrap-es256.pem -pubout -outform DER | base64 -w0 > pub.b64
 redis-cli HSET aiot:jwt:keys k2026-12 "$(cat pub.b64)"
 ```
 
-轮换顺序：先发布新公钥，等待一个 `sync-interval`，Bootstrap 再切换签发私钥；旧公钥在旧 JWT 全部过期后用 `HDEL` 删除。Hash 被清空时 Broker 保留内存中已有的公钥。
+轮换顺序：先发布新公钥，等待一个 `sync-interval`，Bootstrap 再切换签发私钥；旧公钥在旧 JWT 全部过期后用 `HDEL` 删除。Hash 被清空时 Broker 保留内存中已有的公钥（防止 Redis 丢数据导致全网锁死），因此**紧急吊销签名密钥时不能清空整个 Hash**：先发布替代 `kid`，再删除泄露的 `kid`，不要留下空 Hash。
 
 吊销（分值填该凭据最晚的过期时间，过期后可删除）：
 
@@ -69,6 +69,8 @@ redis-cli HSET aiot:jwt:keys k2026-12 "$(cat pub.b64)"
 redis-cli ZADD aiot:jwt:revoked 1798000000000 e:tbox-017
 redis-cli ZREMRANGEBYSCORE aiot:jwt:revoked -inf "$(date +%s%3N)"
 ```
+
+清理命令删掉最后一个过期成员时 Redis 会删除整个键；Broker 会保留尚未到期的吊销、丢弃已过期的，不会让过期吊销永久生效。
 
 吊销只阻止重新建连。踢掉已在线的连接需要 `ForceDisconnect`，在「下行与集群治理」计划中实现。
 

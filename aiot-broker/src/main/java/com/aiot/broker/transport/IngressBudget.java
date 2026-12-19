@@ -53,9 +53,9 @@ public final class IngressBudget {
         int quarter = Math.max(1, maxCount / 4);
         int mib = 1024 * 1024;
         return new IngressBudget(maxCount, Duration.ofSeconds(20),
-            new Limits(quarter, mib / 2, 4096, 32 * mib),
-            new Limits(Math.max(1, maxCount - 2 * quarter), 2 * mib, 8192, 96 * mib),
-            new Limits(quarter, mib, 2048, 32 * mib),
+            new Limits(quarter, mib / 2, 4096, 16 * mib),
+            new Limits(Math.max(1, maxCount - 2 * quarter), 2 * mib, 8192, 32 * mib),
+            new Limits(quarter, mib, 2048, 16 * mib),
             qos0Rate, qos0Burst);
     }
 

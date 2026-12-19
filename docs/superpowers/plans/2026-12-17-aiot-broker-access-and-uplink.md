@@ -1950,7 +1950,7 @@ public final class KafkaIngressPublisher implements IngressPublisher, SessionEve
     private static Properties producerProperties(String bootstrapServers, IngressPriority priority) {
         Properties props = new Properties();
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
-        props.put(ProducerConfig.BUFFER_MEMORY_CONFIG, priority == IngressPriority.TELEMETRY ? 16L << 20 : 8L << 20);
+        props.put(ProducerConfig.BUFFER_MEMORY_CONFIG, priority == IngressPriority.TELEMETRY ? 64L << 20 : 32L << 20);
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
         props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
         props.put(ProducerConfig.ACKS_CONFIG, "all");
@@ -2009,6 +2009,19 @@ public final class KafkaIngressPublisher implements IngressPublisher, SessionEve
     /** 各级排队、提交和等待回调的总条数（含会话事件）。 */
     public int inFlight() {
         return lanes.values().stream().mapToInt(Lane::size).sum();
+    }
+
+    /** 停机前等待在途记录写完；超时后由 close() 统一失败，避免无限阻塞。 */
+    public void drain(Duration timeout) {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (inFlight() > 0 && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     private static Header header(String key, String value) {
@@ -2779,6 +2792,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.time.Clock;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 
@@ -2875,6 +2889,21 @@ class ClusterSyncTest {
     }
 
     @Test
+    void expiredRevocationsAreDroppedEvenWhenTheKeyWasPrunedAway() throws Exception {
+        var clock = new MutableClock(NOW);
+        redis.zadd("aiot:jwt:revoked", NOW.plusSeconds(60).toEpochMilli(), "e:tbox-disabled");
+        RevocationCache cache = new RevocationCache(connection.async(), clock);
+        assertEquals(1, await(cache.refresh()));
+        assertTrue(cache.isRevoked("tbox-disabled", "any"));
+
+        // 运行手册的清理命令删掉最后一个过期成员后，Redis 会删除整个键
+        clock.advance(java.time.Duration.ofSeconds(120));
+        redis.del("aiot:jwt:revoked");
+        assertEquals(0, await(cache.refresh()));
+        assertFalse(cache.isRevoked("tbox-disabled", "any"), "expired revocation must not be frozen");
+    }
+
+    @Test
     void revocationSnapshotSurvivesALostRevocationKey() throws Exception {
         redis.zadd("aiot:jwt:revoked", NOW.plusSeconds(3600).toEpochMilli(), "e:tbox-disabled");
         RevocationCache cache = new RevocationCache(connection.async(), Clock.fixed(NOW, ZoneOffset.UTC));
@@ -2914,6 +2943,19 @@ class ClusterSyncTest {
     private static <T> T await(CompletionStage<T> stage) throws Exception {
         return stage.toCompletableFuture().get(5, TimeUnit.SECONDS);
     }
+
+    private static final class MutableClock extends Clock {
+        private Instant now;
+
+        MutableClock(Instant now) { this.now = now; }
+
+        void advance(java.time.Duration by) { now = now.plus(by); }
+
+        @Override public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(java.time.ZoneId zone) { return this; }
+        @Override public Instant instant() { return now; }
+        @Override public long millis() { return now.toEpochMilli(); }
+    }
 }
 ```
 
@@ -2950,6 +2992,7 @@ public final class JwtKeyRefresher {
 
     private final RedisAsyncCommands<String, String> redis;
     private final DeviceJwtVerifier verifier;
+    private volatile boolean warnedEmpty;
 
     public JwtKeyRefresher(RedisAsyncCommands<String, String> redis, DeviceJwtVerifier verifier) {
         this.redis = redis;
@@ -2966,8 +3009,15 @@ public final class JwtKeyRefresher {
                     log.warn("Ignoring unparsable JWT public key kid={}", kid);
                 }
             });
-            // 读到空表多半是 Redis 数据丢失，保留现有公钥，避免全网终端同时无法建连
-            if (!keys.isEmpty()) {
+            // 读到空表多半是 Redis 数据丢失，保留现有公钥，避免全网终端同时无法建连。
+            // 紧急吊销签名密钥时不能只删空 Hash：先发布替代 kid，再删除旧的 kid。
+            if (keys.isEmpty()) {
+                if (!warnedEmpty) {
+                    warnedEmpty = true;
+                    log.warn("Published JWT key set is empty; keeping {} existing keys. Rotate to a replacement kid instead of emptying the hash.", verifier.keyCount());
+                }
+            } else {
+                warnedEmpty = false;
                 verifier.replaceKeys(keys);
             }
             return keys.size();
@@ -3040,6 +3090,7 @@ public final class NodeRegistry {
 package com.aiot.broker.cluster;
 
 import com.aiot.broker.directory.RedisKeys;
+import io.lettuce.core.ScoredValue;
 import io.lettuce.core.Range;
 import io.lettuce.core.api.async.RedisAsyncCommands;
 
@@ -3047,7 +3098,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Clock;
-import java.util.Set;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
@@ -3058,7 +3110,7 @@ public final class RevocationCache implements RevocationCheck {
 
     private final RedisAsyncCommands<String, String> redis;
     private final Clock clock;
-    private volatile Set<String> revoked = Set.of();
+    private volatile Map<String, Long> revoked = Map.of();
 
     public RevocationCache(RedisAsyncCommands<String, String> redis, Clock clock) {
         this.redis = redis;
@@ -3066,25 +3118,39 @@ public final class RevocationCache implements RevocationCheck {
     }
 
     public CompletionStage<Integer> refresh() {
-        // 键不存在多半是 Redis 故障切换丢数据，不能把内存快照清空，否则被吊销终端立刻能重连。
-        // 键存在但成员全部过期时才允许清空；平台删除整个键不在约定内，需显式重建。
+        long now = clock.millis();
+        // 键不存在可能是 Redis 丢数据，也可能是清理命令删掉了最后一个过期成员：
+        // 保留尚未到期的成员、丢掉已过期的，两种原因都不会让吊销永久冻结。
         return redis.exists(RedisKeys.JWT_REVOKED).thenCompose(exists -> {
             if (exists == 0L) {
-                log.warn("JWT revocation key missing; keeping last snapshot of {} entries", revoked.size());
-                return CompletableFuture.completedFuture(revoked.size());
+                Map<String, Long> kept = new HashMap<>();
+                revoked.forEach((member, until) -> {
+                    if (until > now) kept.put(member, until);
+                });
+                if (kept.size() != revoked.size()) {
+                    log.info("Dropped {} expired revocations after the key disappeared", revoked.size() - kept.size());
+                } else if (!kept.isEmpty()) {
+                    log.warn("JWT revocation key missing; keeping {} unexpired entries", kept.size());
+                }
+                revoked = Map.copyOf(kept);
+                return CompletableFuture.completedFuture(kept.size());
             }
-            Range<Long> notYetExpired = Range.from(Range.Boundary.excluding(clock.millis()), Range.Boundary.unbounded());
-            return redis.zrangebyscore(RedisKeys.JWT_REVOKED, notYetExpired).thenApply(members -> {
-                revoked = Set.copyOf(members);
-                return members.size();
+            Range<Long> notYetExpired = Range.from(Range.Boundary.excluding(now), Range.Boundary.unbounded());
+            return redis.zrangebyscoreWithScores(RedisKeys.JWT_REVOKED, notYetExpired).thenApply(entries -> {
+                Map<String, Long> next = new HashMap<>();
+                for (ScoredValue<String> entry : entries) {
+                    next.put(entry.getValue(), (long) entry.getScore());
+                }
+                revoked = Map.copyOf(next);
+                return next.size();
             });
         });
     }
 
     @Override
     public boolean isRevoked(String endpointId, String jti) {
-        Set<String> snapshot = revoked;
-        return snapshot.contains("e:" + endpointId) || snapshot.contains("j:" + jti);
+        Map<String, Long> snapshot = revoked;
+        return snapshot.containsKey("e:" + endpointId) || snapshot.containsKey("j:" + jti);
     }
 }
 ```
@@ -3105,7 +3171,7 @@ public interface RevocationCheck {
 
 Run: `mvn -pl aiot-broker -am test -Dtest='ClusterSyncTest' -Dsurefire.failIfNoSpecifiedTests=false`
 
-Expected: PASS，`Tests run: 5, Failures: 0, Errors: 0, Skipped: 0`。
+Expected: PASS，`Tests run: 6, Failures: 0, Errors: 0, Skipped: 0`。
 
 - [ ] **Step 5: 核对暂存范围并提交**
 
@@ -3771,7 +3837,6 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
                 .setKeepAliveSeconds(session.keepAliveSeconds())
                 .build()
         );
-        outboundSink.opened(context.getSelf());
     }
 
     @Override
@@ -4052,6 +4117,8 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
         ActorRef<SessionActor.Command> ref = getContext().spawnAnonymous(
             SessionActor.create(session, services, msg.sink())
         );
+        // 先把 ActorRef 交给连接，再让 Actor 运行：连接关闭时 channelInactive 才能找到它并投递停止指令
+        msg.sink().opened(ref);
         getContext().watchWith(ref, new SessionStopped(key, ref));
         sessions.put(key, new ActiveSession(session, ref, msg.sink()));
         return this;
@@ -4600,6 +4667,11 @@ class ConnectionFlowTest {
             nodeChannel.runScheduledPendingTasks();
             assertTrue(nodeChannel.isActive());
             assertNull(nodeChannel.readOutbound());
+
+            // 跨过 1.5×KeepAlive 的读空闲阈值：暂停读取不能被误判为终端失联
+            nodeChannel.advanceTimeBy(100, TimeUnit.SECONDS);
+            nodeChannel.runScheduledPendingTasks();
+            assertTrue(nodeChannel.isActive(), "paused reads must not trigger KEEPALIVE_TIMEOUT");
 
             held.forEach(IngressBudget.Window.Permit::close);
             nodeChannel.advanceTimeBy(100, TimeUnit.MILLISECONDS);
@@ -5665,9 +5737,9 @@ public final class IngressBudget {
         int quarter = Math.max(1, maxCount / 4);
         int mib = 1024 * 1024;
         return new IngressBudget(maxCount, Duration.ofSeconds(20),
-            new Limits(quarter, mib / 2, 4096, 32 * mib),
-            new Limits(Math.max(1, maxCount - 2 * quarter), 2 * mib, 8192, 96 * mib),
-            new Limits(quarter, mib, 2048, 32 * mib),
+            new Limits(quarter, mib / 2, 4096, 16 * mib),
+            new Limits(Math.max(1, maxCount - 2 * quarter), 2 * mib, 8192, 32 * mib),
+            new Limits(quarter, mib, 2048, 16 * mib),
             qos0Rate, qos0Burst);
     }
 
@@ -6121,14 +6193,12 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
     }
 
     private void onSessionOpened(ChannelHandlerContext ctx) {
-        if (state != State.CONNECTED) {
-            return;
-        }
-        if (!ctx.channel().isActive()) {
-            // 连接在 Actor 启动前已关闭：显式停止会话，补出 OFFLINE 并注销目录
+        if (state != State.CONNECTED || !ctx.channel().isActive()) {
+            // 连接在 Actor 启动前或启动瞬间已关闭：显式停止会话，补出 OFFLINE 并注销目录。
+            // 此时 state 可能已是 REJECTED，不能再直接返回。
             ActorRef<SessionActor.Command> opened = sink.actorOrNull();
-            if (opened != null) {
-                opened.tell(new SessionActor.DisconnectRequested(session, DisconnectReason.CONNECTION_LOST));
+            if (opened != null && session != null) {
+                opened.tell(new SessionActor.DisconnectRequested(session, closeReason));
             }
             return;
         }
@@ -6247,6 +6317,10 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
     @Override
     public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
         if (evt instanceof IdleStateEvent) {
+            // 背压暂停读取期间不会有 channelRead，读空闲计时不代表终端失联；恢复读取后再按空闲关闭
+            if (flow != null && !ctx.channel().config().isAutoRead()) {
+                return;
+            }
             // 握手超时或读空闲超过 1.5 倍 Keep Alive：直接关闭释放 fd，防止 CLOSE_WAIT 堆积
             closeWith(ctx, DisconnectReason.KEEPALIVE_TIMEOUT);
         } else {
@@ -6725,6 +6799,7 @@ import org.springframework.stereotype.Component;
 import java.io.File;
 import java.net.InetAddress;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -6883,6 +6958,8 @@ public class BrokerRuntime implements SmartLifecycle {
         }
         if (publisher != null) {
             try {
+                // PostStop 的上线/下线事件是异步提交的；先等它们写完，再清空队列并关闭生产者
+                publisher.drain(Duration.ofSeconds(5));
                 publisher.close();
             } catch (RuntimeException e) {
                 log.warn("Kafka shutdown incomplete: {}", e.toString());
@@ -7071,7 +7148,7 @@ git commit -m "feat: 启动、停机与真实依赖联调"
 | `kafka-max-in-flight` | | `20000` | 全节点等待 Kafka 确认的上行条数上限。超出时 QoS 0 上行被丢弃，QoS 1 上行不确认并断开该连接。 |
 | `max-mqtt-frame-bytes` | | `131072` | MQTT 报文长度上限，超出即断开。 |
 | `min-keep-alive-seconds` / `max-keep-alive-seconds` | | `30` / `300` | Keep Alive 允许范围，范围外的 `CONNECT` 被拒绝。 |
-| `max-in-flight-per-session` | | `64` | 单连接等待 Kafka 确认的 QoS 1 条数上限，超出即断开。 |
+| `max-in-flight-per-session` | | `64` | 单连接 QoS 1 确认窗口上限（Actor 层），超出以 `PROTOCOL_ERROR` 断开。传输层另按级别限制在途条数与字节，准入失败时 QoS 1 以 `PERSIST_FAILED` 断开。 |
 | `qos0-rate` / `qos0-burst` | | `200` / `200` | 单连接 QoS 0 的 token-bucket 速率与突发上限，超出直接丢弃并计数。 |
 | `heartbeat-interval` / `heartbeat-ttl` | | `5s` / `15s` | 节点心跳的刷新间隔与过期时间。 |
 | `sync-interval` | | `2s` | 从 Redis 同步 JWT 公钥与吊销名单的间隔，即吊销生效的最大延迟。 |
@@ -7100,7 +7177,7 @@ openssl pkey -in bootstrap-es256.pem -pubout -outform DER | base64 -w0 > pub.b64
 redis-cli HSET aiot:jwt:keys k2026-12 "$(cat pub.b64)"
 ```
 
-轮换顺序：先发布新公钥，等待一个 `sync-interval`，Bootstrap 再切换签发私钥；旧公钥在旧 JWT 全部过期后用 `HDEL` 删除。Hash 被清空时 Broker 保留内存中已有的公钥。
+轮换顺序：先发布新公钥，等待一个 `sync-interval`，Bootstrap 再切换签发私钥；旧公钥在旧 JWT 全部过期后用 `HDEL` 删除。Hash 被清空时 Broker 保留内存中已有的公钥（防止 Redis 丢数据导致全网锁死），因此**紧急吊销签名密钥时不能清空整个 Hash**：先发布替代 `kid`，再删除泄露的 `kid`，不要留下空 Hash。
 
 吊销（分值填该凭据最晚的过期时间，过期后可删除）：
 
@@ -7108,6 +7185,8 @@ redis-cli HSET aiot:jwt:keys k2026-12 "$(cat pub.b64)"
 redis-cli ZADD aiot:jwt:revoked 1798000000000 e:tbox-017
 redis-cli ZREMRANGEBYSCORE aiot:jwt:revoked -inf "$(date +%s%3N)"
 ```
+
+清理命令删掉最后一个过期成员时 Redis 会删除整个键；Broker 会保留尚未到期的吊销、丢弃已过期的，不会让过期吊销永久生效。
 
 吊销只阻止重新建连。踢掉已在线的连接需要 `ForceDisconnect`，在「下行与集群治理」计划中实现。
 
@@ -7183,7 +7262,7 @@ redis-cli HGETALL aiot:session:prod:tbox-017
 
 Run: `mvn test`
 
-Expected: PASS，公共模块 12 个、契约模块 1 个、Broker 模块 93 个；无失败、跳过或 `LEAK:`，构建结果 `BUILD SUCCESS`。
+Expected: PASS，公共模块 12 个、契约模块 1 个、Broker 模块 94 个；无失败、跳过或 `LEAK:`，构建结果 `BUILD SUCCESS`。
 
 - [ ] **Step 3: 核对暂存范围并提交**
 

@@ -188,6 +188,11 @@ class ConnectionFlowTest {
             assertTrue(nodeChannel.isActive());
             assertNull(nodeChannel.readOutbound());
 
+            // 跨过 1.5×KeepAlive 的读空闲阈值：暂停读取不能被误判为终端失联
+            nodeChannel.advanceTimeBy(100, TimeUnit.SECONDS);
+            nodeChannel.runScheduledPendingTasks();
+            assertTrue(nodeChannel.isActive(), "paused reads must not trigger KEEPALIVE_TIMEOUT");
+
             held.forEach(IngressBudget.Window.Permit::close);
             nodeChannel.advanceTimeBy(100, TimeUnit.MILLISECONDS);
             nodeChannel.runScheduledPendingTasks();

@@ -69,6 +69,8 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
         ActorRef<SessionActor.Command> ref = getContext().spawnAnonymous(
             SessionActor.create(session, services, msg.sink())
         );
+        // 先把 ActorRef 交给连接，再让 Actor 运行：连接关闭时 channelInactive 才能找到它并投递停止指令
+        msg.sink().opened(ref);
         getContext().watchWith(ref, new SessionStopped(key, ref));
         sessions.put(key, new ActiveSession(session, ref, msg.sink()));
         return this;

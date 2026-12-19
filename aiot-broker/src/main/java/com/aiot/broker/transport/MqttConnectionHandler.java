@@ -223,14 +223,12 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
     }
 
     private void onSessionOpened(ChannelHandlerContext ctx) {
-        if (state != State.CONNECTED) {
-            return;
-        }
-        if (!ctx.channel().isActive()) {
-            // 连接在 Actor 启动前已关闭：显式停止会话，补出 OFFLINE 并注销目录
+        if (state != State.CONNECTED || !ctx.channel().isActive()) {
+            // 连接在 Actor 启动前或启动瞬间已关闭：显式停止会话，补出 OFFLINE 并注销目录。
+            // 此时 state 可能已是 REJECTED，不能再直接返回。
             ActorRef<SessionActor.Command> opened = sink.actorOrNull();
-            if (opened != null) {
-                opened.tell(new SessionActor.DisconnectRequested(session, DisconnectReason.CONNECTION_LOST));
+            if (opened != null && session != null) {
+                opened.tell(new SessionActor.DisconnectRequested(session, closeReason));
             }
             return;
         }
@@ -349,6 +347,10 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
     @Override
     public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
         if (evt instanceof IdleStateEvent) {
+            // 背压暂停读取期间不会有 channelRead，读空闲计时不代表终端失联；恢复读取后再按空闲关闭
+            if (flow != null && !ctx.channel().config().isAutoRead()) {
+                return;
+            }
             // 握手超时或读空闲超过 1.5 倍 Keep Alive：直接关闭释放 fd，防止 CLOSE_WAIT 堆积
             closeWith(ctx, DisconnectReason.KEEPALIVE_TIMEOUT);
         } else {

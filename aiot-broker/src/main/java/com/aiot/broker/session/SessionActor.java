@@ -89,7 +89,6 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
                 .setKeepAliveSeconds(session.keepAliveSeconds())
                 .build()
         );
-        outboundSink.opened(context.getSelf());
     }
 
     @Override

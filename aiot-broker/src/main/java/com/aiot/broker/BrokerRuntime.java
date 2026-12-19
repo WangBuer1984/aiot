@@ -32,6 +32,7 @@ import org.springframework.stereotype.Component;
 import java.io.File;
 import java.net.InetAddress;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -190,6 +191,8 @@ public class BrokerRuntime implements SmartLifecycle {
         }
         if (publisher != null) {
             try {
+                // PostStop 的上线/下线事件是异步提交的；先等它们写完，再清空队列并关闭生产者
+                publisher.drain(Duration.ofSeconds(5));
                 publisher.close();
             } catch (RuntimeException e) {
                 log.warn("Kafka shutdown incomplete: {}", e.toString());

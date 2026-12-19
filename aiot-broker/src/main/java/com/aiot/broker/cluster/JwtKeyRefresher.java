@@ -20,6 +20,7 @@ public final class JwtKeyRefresher {
 
     private final RedisAsyncCommands<String, String> redis;
     private final DeviceJwtVerifier verifier;
+    private volatile boolean warnedEmpty;
 
     public JwtKeyRefresher(RedisAsyncCommands<String, String> redis, DeviceJwtVerifier verifier) {
         this.redis = redis;
@@ -36,8 +37,15 @@ public final class JwtKeyRefresher {
                     log.warn("Ignoring unparsable JWT public key kid={}", kid);
                 }
             });
-            // 读到空表多半是 Redis 数据丢失，保留现有公钥，避免全网终端同时无法建连
-            if (!keys.isEmpty()) {
+            // 读到空表多半是 Redis 数据丢失，保留现有公钥，避免全网终端同时无法建连。
+            // 紧急吊销签名密钥时不能只删空 Hash：先发布替代 kid，再删除旧的 kid。
+            if (keys.isEmpty()) {
+                if (!warnedEmpty) {
+                    warnedEmpty = true;
+                    log.warn("Published JWT key set is empty; keeping {} existing keys. Rotate to a replacement kid instead of emptying the hash.", verifier.keyCount());
+                }
+            } else {
+                warnedEmpty = false;
                 verifier.replaceKeys(keys);
             }
             return keys.size();

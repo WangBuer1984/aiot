@@ -24,6 +24,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.time.Clock;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 
@@ -120,6 +121,21 @@ class ClusterSyncTest {
     }
 
     @Test
+    void expiredRevocationsAreDroppedEvenWhenTheKeyWasPrunedAway() throws Exception {
+        var clock = new MutableClock(NOW);
+        redis.zadd("aiot:jwt:revoked", NOW.plusSeconds(60).toEpochMilli(), "e:tbox-disabled");
+        RevocationCache cache = new RevocationCache(connection.async(), clock);
+        assertEquals(1, await(cache.refresh()));
+        assertTrue(cache.isRevoked("tbox-disabled", "any"));
+
+        // 运行手册的清理命令删掉最后一个过期成员后，Redis 会删除整个键
+        clock.advance(java.time.Duration.ofSeconds(120));
+        redis.del("aiot:jwt:revoked");
+        assertEquals(0, await(cache.refresh()));
+        assertFalse(cache.isRevoked("tbox-disabled", "any"), "expired revocation must not be frozen");
+    }
+
+    @Test
     void revocationSnapshotSurvivesALostRevocationKey() throws Exception {
         redis.zadd("aiot:jwt:revoked", NOW.plusSeconds(3600).toEpochMilli(), "e:tbox-disabled");
         RevocationCache cache = new RevocationCache(connection.async(), Clock.fixed(NOW, ZoneOffset.UTC));
@@ -158,5 +174,18 @@ class ClusterSyncTest {
 
     private static <T> T await(CompletionStage<T> stage) throws Exception {
         return stage.toCompletableFuture().get(5, TimeUnit.SECONDS);
+    }
+
+    private static final class MutableClock extends Clock {
+        private Instant now;
+
+        MutableClock(Instant now) { this.now = now; }
+
+        void advance(java.time.Duration by) { now = now.plus(by); }
+
+        @Override public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(java.time.ZoneId zone) { return this; }
+        @Override public Instant instant() { return now; }
+        @Override public long millis() { return now.toEpochMilli(); }
     }
 }

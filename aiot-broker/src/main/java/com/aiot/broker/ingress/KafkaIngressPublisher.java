@@ -74,7 +74,7 @@ public final class KafkaIngressPublisher implements IngressPublisher, SessionEve
     private static Properties producerProperties(String bootstrapServers, IngressPriority priority) {
         Properties props = new Properties();
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
-        props.put(ProducerConfig.BUFFER_MEMORY_CONFIG, priority == IngressPriority.TELEMETRY ? 16L << 20 : 8L << 20);
+        props.put(ProducerConfig.BUFFER_MEMORY_CONFIG, priority == IngressPriority.TELEMETRY ? 64L << 20 : 32L << 20);
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
         props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
         props.put(ProducerConfig.ACKS_CONFIG, "all");
@@ -133,6 +133,19 @@ public final class KafkaIngressPublisher implements IngressPublisher, SessionEve
     /** 各级排队、提交和等待回调的总条数（含会话事件）。 */
     public int inFlight() {
         return lanes.values().stream().mapToInt(Lane::size).sum();
+    }
+
+    /** 停机前等待在途记录写完；超时后由 close() 统一失败，避免无限阻塞。 */
+    public void drain(Duration timeout) {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (inFlight() > 0 && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     private static Header header(String key, String value) {
