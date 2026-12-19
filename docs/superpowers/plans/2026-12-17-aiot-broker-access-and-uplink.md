@@ -137,6 +137,7 @@
 
 ```gitignore
 target/
+.superpowers/
 ```
 
 创建 `aiot-broker/pom.xml`：
@@ -2874,6 +2875,19 @@ class ClusterSyncTest {
     }
 
     @Test
+    void revocationSnapshotSurvivesALostRevocationKey() throws Exception {
+        redis.zadd("aiot:jwt:revoked", NOW.plusSeconds(3600).toEpochMilli(), "e:tbox-disabled");
+        RevocationCache cache = new RevocationCache(connection.async(), Clock.fixed(NOW, ZoneOffset.UTC));
+        assertEquals(1, await(cache.refresh()));
+        assertTrue(cache.isRevoked("tbox-disabled", "any"));
+
+        // Redis 故障切换丢了吊销键：不能把内存快照清空，否则被吊销终端立刻能重连
+        redis.del("aiot:jwt:revoked");
+        assertEquals(1, await(cache.refresh()));
+        assertTrue(cache.isRevoked("tbox-disabled", "any"));
+    }
+
+    @Test
     void jwtKeyRefresherLoadsPublishedKeysAndKeepsThemWhenTheHashDisappears() throws Exception {
         KeyPair keyPair = newKeyPair();
         redis.hset("aiot:jwt:keys", "k1", EcKeys.toBase64(keyPair.getPublic()));
@@ -3029,12 +3043,18 @@ import com.aiot.broker.directory.RedisKeys;
 import io.lettuce.core.Range;
 import io.lettuce.core.api.async.RedisAsyncCommands;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.time.Clock;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 /** 吊销名单的本地内存副本。建连时只查内存；Redis 不可用时沿用上一次同步的结果。 */
 public final class RevocationCache implements RevocationCheck {
+
+    private static final Logger log = LoggerFactory.getLogger(RevocationCache.class);
 
     private final RedisAsyncCommands<String, String> redis;
     private final Clock clock;
@@ -3046,10 +3066,18 @@ public final class RevocationCache implements RevocationCheck {
     }
 
     public CompletionStage<Integer> refresh() {
-        Range<Long> notYetExpired = Range.from(Range.Boundary.excluding(clock.millis()), Range.Boundary.unbounded());
-        return redis.zrangebyscore(RedisKeys.JWT_REVOKED, notYetExpired).thenApply(members -> {
-            revoked = Set.copyOf(members);
-            return members.size();
+        // 键不存在多半是 Redis 故障切换丢数据，不能把内存快照清空，否则被吊销终端立刻能重连。
+        // 键存在但成员全部过期时才允许清空；平台删除整个键不在约定内，需显式重建。
+        return redis.exists(RedisKeys.JWT_REVOKED).thenCompose(exists -> {
+            if (exists == 0L) {
+                log.warn("JWT revocation key missing; keeping last snapshot of {} entries", revoked.size());
+                return CompletableFuture.completedFuture(revoked.size());
+            }
+            Range<Long> notYetExpired = Range.from(Range.Boundary.excluding(clock.millis()), Range.Boundary.unbounded());
+            return redis.zrangebyscore(RedisKeys.JWT_REVOKED, notYetExpired).thenApply(members -> {
+                revoked = Set.copyOf(members);
+                return members.size();
+            });
         });
     }
 
@@ -3284,6 +3312,15 @@ class SessionActorTest {
     }
 
     @Test
+    void expiredQos0InMailboxIsDroppedNotClosed() throws Exception {
+        actor.tell(new SessionActor.InboundPublish(session, new SessionActor.Delivery(1, null, System.nanoTime() - 1),
+            IngressPriority.TELEMETRY, "aiot/v1/prod/tbox-01/up/telemetry", false, Instant.now(), new byte[1]));
+        assertNull(sink.closes.poll(300, TimeUnit.MILLISECONDS));
+        assertTrue(ingress.pending.isEmpty());
+        assertTrue(sink.pubAcks.isEmpty());
+    }
+
+    @Test
     void expiredInMailboxIsNeverSubmitted() throws Exception {
         actor.tell(new SessionActor.InboundPublish(session, new SessionActor.Delivery(1, 7, System.nanoTime() - 1),
             IngressPriority.CONTROL, "aiot/v1/prod/tbox-01/up/reply", false, Instant.now(), new byte[1]));
@@ -3334,6 +3371,7 @@ class SessionSupervisorTest {
 
     private ManualIngress ingress;
     private RecordingEvents events;
+    private InMemoryDirectory directory;
     private ActorRef<SessionSupervisor.Command> supervisor;
 
     @AfterAll
@@ -3345,8 +3383,9 @@ class SessionSupervisorTest {
     void spawnSupervisor() {
         ingress = new ManualIngress();
         events = new RecordingEvents();
+        directory = new InMemoryDirectory();
         supervisor = testKit.spawn(SessionSupervisor.create(
-            new SessionServices(ingress, events, new InMemoryDirectory(), SessionTestKit.NODE, 16)
+            new SessionServices(ingress, events, directory, SessionTestKit.NODE, 16)
         ));
     }
 
@@ -3427,6 +3466,36 @@ class SessionSupervisorTest {
         supervisor.tell(new SessionSupervisor.OpenSession(old, stale));
         assertEquals(DisconnectReason.SUPERSEDED, stale.closes.poll(3, TimeUnit.SECONDS));
         assertTrue(current.closes.isEmpty());
+    }
+
+    @Test
+    void closedSinkNeverSpawnsASessionOrEmitsOnline() throws Exception {
+        RecordingSink closed = new RecordingSink();
+        closed.closeConnection(DisconnectReason.CONNECTION_LOST);
+        var session = SessionTestKit.context("tbox-01", 2L);
+
+        supervisor.tell(new SessionSupervisor.OpenSession(session, closed));
+
+        assertNull(closed.actor.getNow(null));
+        assertNull(events.events.poll(200, TimeUnit.MILLISECONDS));
+        assertTrue(directory.unregistered.contains("prod:tbox-01@2"));
+    }
+
+    @Test
+    void directoryOwnershipOverridesEpochWhenDecidingTakeover() throws Exception {
+        RecordingSink older = new RecordingSink();
+        RecordingSink newer = new RecordingSink();
+        var current = SessionTestKit.context("tbox-01", 9L);
+        supervisor.tell(new SessionSupervisor.OpenSession(current, older));
+        // 新连接已从目录接管 current：epoch 因回滚更低，但 previousConnectionId 指向 current
+        var takeover = new SessionContext(current.sessionKey(), 1L, java.util.UUID.randomUUID(),
+            current.registrationOrder() + 1, "tbox-m1", "tbox-m1-r3", "10.0.0.8:50123", 60,
+            current.connectionId().toString());
+
+        supervisor.tell(new SessionSupervisor.OpenSession(takeover, newer));
+
+        assertEquals(DisconnectReason.SUPERSEDED, older.closes.poll(3, TimeUnit.SECONDS));
+        assertTrue(newer.closes.isEmpty());
     }
 
     private SessionEvent takeEvent(SessionEventType type) throws InterruptedException {
@@ -3720,7 +3789,13 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
             return this;
         }
         Delivery delivery = msg.delivery();
-        if (delivery.expired()) return closeAndStop(DisconnectReason.PERSIST_FAILED);
+        if (delivery.expired()) {
+            if (delivery.packetId() == null) {
+                outboundSink.complete(delivery, false);
+                return this;
+            }
+            return closeAndStop(DisconnectReason.PERSIST_FAILED);
+        }
         boolean qos1 = delivery.packetId() != null;
         long rxSeq;
         if (qos1) {
@@ -3764,7 +3839,13 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
 
     private Behavior<Command> onPersisted(Persisted msg) {
         if (!outboundSink.isOpen()) return this;
-        if (msg.delivery().expired()) return closeAndStop(DisconnectReason.PERSIST_FAILED);
+        if (msg.delivery().expired()) {
+            if (msg.rxSeq() <= 0) {
+                outboundSink.complete(msg.delivery(), false);
+                return this;
+            }
+            return closeAndStop(DisconnectReason.PERSIST_FAILED);
+        }
         if (msg.rxSeq() <= 0) {
             outboundSink.complete(msg.delivery(), msg.success());
         } else if (!msg.success()) {
@@ -3840,8 +3921,22 @@ public record SessionContext(
     String productId,
     String productRevision,
     String remoteAddress,
-    int keepAliveSeconds
+    int keepAliveSeconds,
+    String previousConnectionId
 ) {
+    public SessionContext(
+        SessionKey sessionKey,
+        long epoch,
+        UUID connectionId,
+        long registrationOrder,
+        String productId,
+        String productRevision,
+        String remoteAddress,
+        int keepAliveSeconds
+    ) {
+        this(sessionKey, epoch, connectionId, registrationOrder, productId, productRevision, remoteAddress, keepAliveSeconds, "");
+    }
+
     public String endpointId() {
         return sessionKey.clientId();
     }
@@ -3936,12 +4031,15 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
     private Behavior<Command> onOpenSession(OpenSession msg) {
         SessionContext session = msg.session();
         SessionKey key = session.sessionKey();
+        // 连接可能在目录注册后、Actor 创建前就关闭；此时不能再生成会话，否则会留下没有 OFFLINE 的 ONLINE。
+        if (!msg.sink().isOpen()) {
+            services.unregister(session);
+            return this;
+        }
         ActiveSession existing = sessions.get(key);
         if (existing != null) {
             SessionContext current = existing.session();
-            // 目录可能重复给出相同 epoch。以发起注册时的本地序号破平局，不按回调到达顺序。
-            if (session.epoch() < current.epoch()
-                || (session.epoch() == current.epoch() && session.registrationOrder() <= current.registrationOrder())) {
+            if (!takesOver(session, current)) {
                 msg.sink().closeConnection(DisconnectReason.SUPERSEDED);
                 if (!session.connectionId().equals(current.connectionId())) {
                     services.unregister(session);
@@ -3957,6 +4055,24 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
         getContext().watchWith(ref, new SessionStopped(key, ref));
         sessions.put(key, new ActiveSession(session, ref, msg.sink()));
         return this;
+    }
+
+    /**
+     * 归属判定优先使用目录返回的接管关系：若 incoming 的 previousConnectionId 指向 current，
+     * 说明 incoming 已经从目录接管了 current，即使 epoch 因 Redis 回滚更低也以它为准。
+     * 两者都没有接管关系时，才退回 epoch 与本地注册序号。
+     */
+    private static boolean takesOver(SessionContext incoming, SessionContext current) {
+        if (!incoming.previousConnectionId().isEmpty()
+            && incoming.previousConnectionId().equals(current.connectionId().toString())) {
+            return true;
+        }
+        if (!current.previousConnectionId().isEmpty()
+            && current.previousConnectionId().equals(incoming.connectionId().toString())) {
+            return false;
+        }
+        return incoming.epoch() > current.epoch()
+            || (incoming.epoch() == current.epoch() && incoming.registrationOrder() > current.registrationOrder());
     }
 
     private Behavior<Command> onSessionStopped(SessionStopped msg) {
@@ -4307,6 +4423,7 @@ import com.aiot.common.auth.DeviceJwtVerifier;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.mqtt.MqttConnAckMessage;
 import io.netty.handler.codec.mqtt.MqttPubAckMessage;
+import io.netty.handler.codec.mqtt.MqttPublishMessage;
 import io.netty.handler.timeout.IdleStateHandler;
 import org.apache.pekko.actor.testkit.typed.javadsl.ActorTestKit;
 import org.apache.pekko.actor.testkit.typed.javadsl.TestProbe;
@@ -4527,6 +4644,55 @@ class ConnectionFlowTest {
         } finally {
             newChannel.finishAndReleaseAll();
         }
+    }
+
+    @Test
+    void timeSyncRepliesShareTheQos0TokenBucket() throws Exception {
+        var rateBudget = new IngressBudget(16, Duration.ofSeconds(2),
+            new IngressBudget.Limits(8, 4096, 10, 8 * 1024),
+            new IngressBudget.Limits(8, 4096, 10, 8 * 1024),
+            new IngressBudget.Limits(8, 4096, 10, 8 * 1024),
+            1, 1);
+        var nodeChannel = new EmbeddedChannel();
+        var nodeServices = new ConnectionServices(BrokerNettyConfig.defaults("localhost", 0), verifier,
+            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(), rateBudget);
+        nodeChannel.pipeline().addLast("idleHandler", new IdleStateHandler(10, 0, 0));
+        nodeChannel.pipeline().addLast(new MqttConnectionHandler(nodeServices));
+        try {
+            nodeChannel.writeInbound(MqttTestClient.connect("box", token, 60));
+            nodeChannel.runPendingTasks();
+            var nodeSink = supervisor.expectMessageClass(SessionSupervisor.OpenSession.class).sink();
+            nodeSink.opened(actor.ref());
+            nodeChannel.runPendingTasks();
+            assertInstanceOf(MqttConnAckMessage.class, nodeChannel.readOutbound());
+
+            String timeTopic = "aiot/v1/prod/box/up/time";
+            nodeChannel.writeInbound(MqttTestClient.publish(timeTopic, AT_MOST_ONCE, 0, new byte[8]));
+            nodeChannel.runPendingTasks();
+            var reply = (MqttPublishMessage) nodeChannel.readOutbound();
+            assertNotNull(reply, "first time-sync request must be answered");
+            reply.release();
+
+            nodeChannel.writeInbound(MqttTestClient.publish(timeTopic, AT_MOST_ONCE, 0, new byte[8]));
+            nodeChannel.runPendingTasks();
+            assertNull(nodeChannel.readOutbound(), "second request exceeds the QoS 0 token bucket");
+            assertEquals(1, rateBudget.droppedQos0());
+        } finally {
+            nodeChannel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void qos0StallDropsInsteadOfClosingTheConnection() throws Exception {
+        connect();
+        channel.writeInbound(MqttTestClient.publish(TOPIC, AT_MOST_ONCE, 0, new byte[1]));
+        channel.runPendingTasks();
+
+        channel.advanceTimeBy(3, TimeUnit.SECONDS);
+        channel.runScheduledPendingTasks();
+
+        assertTrue(channel.isActive(), "a stalled QoS 0 write must not close the connection");
+        assertEquals(1, budget.droppedQos0());
     }
 
     @Test
@@ -5272,7 +5438,7 @@ import java.util.concurrent.TimeUnit;
 final class ChannelFlow {
     private record Pending(IngressBudget.Window.Permit permit, ScheduledFuture<?> timer) {
         void release() {
-            timer.cancel(false);
+            if (timer != null) timer.cancel(false);
             permit.close();
         }
     }
@@ -5321,7 +5487,11 @@ final class ChannelFlow {
         if (permit == null) return null;
         Delivery delivery = new Delivery(++nextTicket, packetId, deadline);
         try {
-            pending.put(delivery, new Pending(permit, ctx.executor().schedule(fail, remaining, TimeUnit.NANOSECONDS)));
+            // QoS 0 不承诺送达：超时只丢弃并归还额度，不安排断连计时器，避免 Kafka 变慢时集体断开
+            ScheduledFuture<?> timer = packetId == null
+                ? ctx.executor().schedule(() -> complete(delivery, false), remaining, TimeUnit.NANOSECONDS)
+                : ctx.executor().schedule(fail, remaining, TimeUnit.NANOSECONDS);
+            pending.put(delivery, new Pending(permit, timer));
             return delivery;
         } catch (RuntimeException rejected) {
             permit.close();
@@ -5357,6 +5527,13 @@ final class ChannelFlow {
         }
     }
 
+    /** 校时等本地直回的 QoS 0 流量与业务 QoS 0 共用同一个单连接令牌桶。 */
+    boolean tryAcquireQos0() {
+        if (window.tryAcquireQoS0()) return true;
+        budget.dropQos0();
+        return false;
+    }
+
     void refreshReads() {
         if (!ctx.channel().isActive()) return;
         paused.removeIf(priority -> !window.localAtLeast(priority, 60));
@@ -5371,8 +5548,10 @@ final class ChannelFlow {
         if (resumeCheck == null) {
             resumeCheck = ctx.executor().scheduleWithFixedDelay(this::refreshReads, 50, 50, TimeUnit.MILLISECONDS);
         }
-        // 只有连接自身窗口到高水位才计时断开；节点级饱和时断开全部连接只会制造重连洪峰。
-        if (!paused.isEmpty()) {
+        // 只有连接自身窗口被 QoS 1 占满才计时断开；节点级饱和或仅 QoS 0 积压时断开连接没有意义，
+        // QoS 0 会由自己的超时计时器丢弃并归还额度。
+        boolean qos1Backlogged = pending.keySet().stream().anyMatch(delivery -> delivery.packetId() != null);
+        if (!paused.isEmpty() && qos1Backlogged) {
             if (pauseTimeout == null) {
                 pauseTimeout = ctx.executor().schedule(fail, budget.timeoutNanos(), TimeUnit.NANOSECONDS);
             }
@@ -5479,13 +5658,17 @@ public final class IngressBudget {
 
     /** 测试与装配默认：单连接 QoS 0 约 200 条/秒，突发容量 200。 */
     public static IngressBudget defaults(int maxCount) {
+        return defaults(maxCount, 200, 200);
+    }
+
+    public static IngressBudget defaults(int maxCount, int qos0Rate, int qos0Burst) {
         int quarter = Math.max(1, maxCount / 4);
         int mib = 1024 * 1024;
         return new IngressBudget(maxCount, Duration.ofSeconds(20),
             new Limits(quarter, mib / 2, 4096, 32 * mib),
             new Limits(Math.max(1, maxCount - 2 * quarter), 2 * mib, 8192, 96 * mib),
             new Limits(quarter, mib, 2048, 32 * mib),
-            200, 200);
+            qos0Rate, qos0Burst);
     }
 
     /** 未指定速率时沿用默认 200/200，便于原有测试只关心条数与字节额度。 */
@@ -5786,6 +5969,7 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
     private SessionContext session;
     private TopicAcl acl;
     private UUID connectionId;
+    private long registrationOrder;
     private long queuedBytesBehindConnect;
     private DisconnectReason closeReason = DisconnectReason.CONNECTION_LOST;
     private ChannelFlow flow;
@@ -5890,6 +6074,8 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         this.sessionKey = new SessionKey(claims.scope(), clientId);
         this.acl = new TopicAcl(claims);
         this.connectionId = IdGenerator.nextUuidV7();
+        // 在跨到 Redis 之前取号：注册序号必须反映发起顺序，不能反映各 EventLoop 的回调到达顺序
+        this.registrationOrder = REGISTRATION_ORDERS.incrementAndGet();
         // 目录返回前不读取后续报文，避免终端紧跟 CONNECT 发出的 PUBLISH 在会话建立前到达
         ctx.channel().config().setAutoRead(false);
         try {
@@ -5918,11 +6104,12 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
             sessionKey,
             registration.epoch(),
             connectionId,
-            REGISTRATION_ORDERS.incrementAndGet(),
+            registrationOrder,
             claims.productId(),
             claims.productRevision(),
             formatRemoteAddress(ch.remoteAddress()),
-            keepAlive
+            keepAlive,
+            registration.previousConnectionId()
         );
         this.state = State.CONNECTED;
         this.flow = new ChannelFlow(ctx, services.budget(), () -> closeWith(ctx, DisconnectReason.PERSIST_FAILED));
@@ -5934,7 +6121,15 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
     }
 
     private void onSessionOpened(ChannelHandlerContext ctx) {
-        if (state != State.CONNECTED || !ctx.channel().isActive()) {
+        if (state != State.CONNECTED) {
+            return;
+        }
+        if (!ctx.channel().isActive()) {
+            // 连接在 Actor 启动前已关闭：显式停止会话，补出 OFFLINE 并注销目录
+            ActorRef<SessionActor.Command> opened = sink.actorOrNull();
+            if (opened != null) {
+                opened.tell(new SessionActor.DisconnectRequested(session, DisconnectReason.CONNECTION_LOST));
+            }
             return;
         }
         ctx.writeAndFlush(connAck(MqttConnectReturnCode.CONNECTION_ACCEPTED));
@@ -5964,8 +6159,11 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
             closeWith(ctx, DisconnectReason.NOT_AUTHORIZED);
             return;
         }
-        // 校时快路径：Broker 本地直回，不经过 Kafka 与 SessionActor
+        // 校时快路径：Broker 本地直回，不经过 Kafka 与 SessionActor；仍受 QoS 0 速率与可写状态约束
         if (qos == MqttQoS.AT_MOST_ONCE && MqttTimeSyncHandler.isTimeSyncTopic(topic)) {
+            if (flow == null || !ctx.channel().isWritable() || !flow.tryAcquireQos0()) {
+                return;
+            }
             MqttTimeSyncHandler.replyFastPath(ctx, topic, msg.payload());
             return;
         }
@@ -6051,6 +6249,8 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         if (evt instanceof IdleStateEvent) {
             // 握手超时或读空闲超过 1.5 倍 Keep Alive：直接关闭释放 fd，防止 CLOSE_WAIT 堆积
             closeWith(ctx, DisconnectReason.KEEPALIVE_TIMEOUT);
+        } else {
+            ctx.fireUserEventTriggered(evt);
         }
     }
 
@@ -6071,6 +6271,7 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
             }
         }
         state = State.REJECTED;
+        ctx.fireChannelInactive();
     }
 
     @Override
@@ -6982,7 +7183,7 @@ redis-cli HGETALL aiot:session:prod:tbox-017
 
 Run: `mvn test`
 
-Expected: PASS，公共模块 12 个、契约模块 1 个、Broker 模块 87 个；无失败、跳过或 `LEAK:`，构建结果 `BUILD SUCCESS`。
+Expected: PASS，公共模块 12 个、契约模块 1 个、Broker 模块 93 个；无失败、跳过或 `LEAK:`，构建结果 `BUILD SUCCESS`。
 
 - [ ] **Step 3: 核对暂存范围并提交**
 

@@ -32,7 +32,7 @@
 | `kafka-max-in-flight` | | `20000` | 全节点等待 Kafka 确认的上行条数上限。超出时 QoS 0 上行被丢弃，QoS 1 上行不确认并断开该连接。 |
 | `max-mqtt-frame-bytes` | | `131072` | MQTT 报文长度上限，超出即断开。 |
 | `min-keep-alive-seconds` / `max-keep-alive-seconds` | | `30` / `300` | Keep Alive 允许范围，范围外的 `CONNECT` 被拒绝。 |
-| `max-in-flight-per-session` | | `64` | 单连接等待 Kafka 确认的 QoS 1 条数上限，超出即断开。 |
+| `max-in-flight-per-session` | | `64` | 单连接 QoS 1 确认窗口上限（Actor 层），超出以 `PROTOCOL_ERROR` 断开。传输层另按级别限制在途条数与字节，准入失败时 QoS 1 以 `PERSIST_FAILED` 断开。 |
 | `qos0-rate` / `qos0-burst` | | `200` / `200` | 单连接 QoS 0 的 token-bucket 速率与突发上限，超出直接丢弃并计数。 |
 | `heartbeat-interval` / `heartbeat-ttl` | | `5s` / `15s` | 节点心跳的刷新间隔与过期时间。 |
 | `sync-interval` | | `2s` | 从 Redis 同步 JWT 公钥与吊销名单的间隔，即吊销生效的最大延迟。 |
