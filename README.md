@@ -22,7 +22,7 @@
 | [1. `aiot-broker` 接入与上行](docs/superpowers/plans/2026-12-17-aiot-broker-access-and-uplink.md) | 已重新生成，待评审 |
 | [2. `aiot-broker` 下行与集群治理](docs/superpowers/plans/2026-12-19-aiot-broker-downlink-and-cluster.md) | 已实现，待评审 |
 | [3. `aiot-bootstrap` 接入调度](docs/superpowers/plans/2026-12-19-aiot-bootstrap.md) | 已实现，待评审 |
-| 4. `aiot-platform` 基座与上行 | 待生成 |
+| [4. `aiot-platform` 基座与上行](docs/superpowers/plans/2026-12-19-aiot-platform-foundation.md) | 已生成，待评审 |
 | 5. 下行、RRPC 与应用接口 | 待生成 |
 | 6. 设备运维能力 | 待生成 |
 
