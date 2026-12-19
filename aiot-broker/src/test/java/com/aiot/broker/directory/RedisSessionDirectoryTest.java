@@ -207,6 +207,18 @@ class RedisSessionDirectoryTest {
     }
 
     @Test
+    void reconcileProcessesAtMostTheRequestedBatch() {
+        var blocked = new AtomicInteger(2);
+        var directory = new RedisSessionDirectory(lostReply(blocked), NODE_A);
+        assertLostReply(directory);
+        directory.reconcile(1);
+        assertEquals(0, blocked.get());
+        assertNotNull(redis.hget(HASH, "connectionId"));
+        directory.reconcile(64);
+        assertEquals(Set.of("epoch"), redis.hgetall(HASH).keySet());
+    }
+
+    @Test
     void failedUnregisterIsRetriedWhileTheNodeIsStillOnline() throws Exception {
         redis.set(RedisKeys.nodeHeartbeat(NODE_A.nodeId()), NODE_A.bootId());
         long epoch = await(nodeA.register(KEY, connectionId)).epoch();

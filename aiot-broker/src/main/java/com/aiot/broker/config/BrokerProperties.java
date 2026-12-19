@@ -32,5 +32,7 @@ public record BrokerProperties(
     @DefaultValue("50000") int maxConnections,
     @DefaultValue("1000") int maxConnectRatePerSecond,
     @DefaultValue("1073741824") long maxOffHeapBytes,
-    @DefaultValue("200") int drainRatePerSecond
+    @DefaultValue("200") int drainRatePerSecond,
+    @DefaultValue("512") int reconcileBatchSize,
+    @DefaultValue("250ms") Duration reconcileInterval
 ) {}

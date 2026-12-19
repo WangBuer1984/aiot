@@ -129,8 +129,13 @@ public final class RedisSessionDirectory implements SessionDirectory {
 
     /** 由 Broker 定期调用。先取出一批再异步重试，避免断网时在同一轮反复处理同一令牌。 */
     public void reconcile() {
-        var batch = new ArrayList<Cleanup>(RECONCILE_BATCH);
-        pending.drainTo(batch, RECONCILE_BATCH);
+        reconcile(RECONCILE_BATCH);
+    }
+
+    public void reconcile(int batchSize) {
+        int size = Math.max(1, batchSize);
+        var batch = new ArrayList<Cleanup>(size);
+        pending.drainTo(batch, size);
         batch.forEach(attempt -> remove(attempt, true));
     }
 }

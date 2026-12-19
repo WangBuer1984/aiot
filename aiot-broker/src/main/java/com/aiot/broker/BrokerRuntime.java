@@ -157,8 +157,8 @@ public class BrokerRuntime implements SmartLifecycle {
             selfProtection.recordOffHeapBytes(io.netty.util.internal.PlatformDependent.usedDirectMemory());
             return java.util.concurrent.CompletableFuture.completedFuture(null);
         });
-        schedule("directory cleanup", 500, () -> {
-            directory.reconcile();
+        schedule("directory cleanup", properties.reconcileInterval().toMillis(), () -> {
+            directory.reconcile(properties.reconcileBatchSize());
             return java.util.concurrent.CompletableFuture.completedFuture(null);
         });
 
