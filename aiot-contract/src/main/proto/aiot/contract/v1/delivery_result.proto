@@ -1,0 +1,29 @@
+// aiot-contract/src/main/proto/aiot/contract/v1/delivery_result.proto
+syntax = "proto3";
+
+package aiot.contract.v1;
+
+option java_package = "com.aiot.contract.v1";
+option java_multiple_files = true;
+
+// Broker 写入 aiot.ingress.control.v1，记录头 kind=delivery。
+message DeliveryResult {
+  string delivery_id = 1;
+  string message_id = 2;
+  string scope = 3;
+  string endpoint_id = 4;
+  DeliveryOutcome outcome = 5;
+  int32 qos = 6;
+  int64 occurred_at_ms = 7;
+  string reason = 8;
+  bool late = 9;  // PUBACK 在截止时间之后到达
+}
+
+enum DeliveryOutcome {
+  DELIVERY_OUTCOME_UNSPECIFIED = 0;
+  SENT_UNCONFIRMED = 1;      // QoS 0 本地写出成功
+  PUBACKED = 2;              // QoS 1 收到 PUBACK
+  UNACKED_ON_DISCONNECT = 3; // 断连时仍未确认
+  NOT_DELIVERED = 4;         // 归属不符、连接不可写或未找到会话
+  WRITE_FAILED = 5;          // 本地写出失败
+}
