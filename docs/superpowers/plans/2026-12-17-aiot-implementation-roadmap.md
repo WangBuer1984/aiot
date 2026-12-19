@@ -22,7 +22,7 @@
 | --- | --- | --- | --- | --- | --- |
 | 0 | 架构基座与公共契约 | 无新增部署 | 冻结跨模块边界、失败语义和验收标准 | 无 | 本文，待评审 |
 | 1 | [Broker 接入与上行](2026-12-17-aiot-broker-access-and-uplink.md) | `aiot-broker` | 凭 JWT 建连，分级准入、Kafka 首写及有序确认，目录注册补偿、本地校时 | 0 | 已生成，待评审 |
-| 2 | [Broker 下行与集群治理](2026-12-19-aiot-broker-downlink-and-cluster.md) | `aiot-broker` | 平台经 gRPC 向在线终端下发并拿到投递结果，跨节点踢线，节点自保护，发布时限速排空 | 1 | 已生成，待评审 |
+| 2 | [Broker 下行与集群治理](2026-12-19-aiot-broker-downlink-and-cluster.md) | `aiot-broker` | 平台经 gRPC 向在线终端下发并拿到投递结果，跨节点踢线，节点自保护，发布时限速排空 | 1 | 已实现，待评审 |
 | 3 | 接入调度 | `aiot-bootstrap` | 终端用一机一证换取入口域名与短期 JWT | 1 | 待生成 |
 | 4 | 平台基座与上行 | `aiot-platform` | 根据接入时的产品修订解码并写出，坏帧进死信，连接记录可查 | 1、3 | 待生成 |
 | 5 | 下行、RRPC 与应用接口 | `aiot-platform` | 应用经 OpenAPI 下发消息、同步调用并查询阶段，禁用设备可秒级踢线 | 2、4 | 待生成 |

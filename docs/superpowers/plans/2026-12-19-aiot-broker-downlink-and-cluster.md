@@ -94,7 +94,7 @@ class DownlinkContractTest {
         assertEquals(4, Owner.getDescriptor().findFieldByName("epoch").getNumber());
         assertEquals(2, DeliverStatus.NOT_SENT.getNumber());
         assertEquals(3, DeliverStatus.UNKNOWN.getNumber());
-        assertEquals(5, DeliveryOutcome.UNACKED_ON_DISCONNECT.getNumber());
+        assertEquals(3, DeliveryOutcome.UNACKED_ON_DISCONNECT.getNumber());
     }
 
     @Test
@@ -102,9 +102,9 @@ class DownlinkContractTest {
         var methods = BrokerDownlinkGrpc.getServiceDescriptor().getMethods().stream()
             .map(MethodDescriptor::getFullMethodName).toList();
         assertEquals(3, methods.size());
-        assertTrue(methods.contains("/aiot.contract.v1.BrokerDownlink/DeliverDownlink"));
-        assertTrue(methods.contains("/aiot.contract.v1.BrokerDownlink/QueryDelivery"));
-        assertTrue(methods.contains("/aiot.contract.v1.BrokerDownlink/ForceDisconnect"));
+        assertTrue(methods.contains("aiot.contract.v1.BrokerDownlink/DeliverDownlink"));
+        assertTrue(methods.contains("aiot.contract.v1.BrokerDownlink/QueryDelivery"));
+        assertTrue(methods.contains("aiot.contract.v1.BrokerDownlink/ForceDisconnect"));
     }
 
     @Test
@@ -274,7 +274,7 @@ enum DeliveryOutcome {
   SENT_UNCONFIRMED = 1;      // QoS 0 本地写出成功
   PUBACKED = 2;              // QoS 1 收到 PUBACK
   UNACKED_ON_DISCONNECT = 3; // 断连时仍未确认
-  NOT_SENT = 4;              // 归属不符、连接不可写或未找到会话
+  NOT_DELIVERED = 4;         // 归属不符、连接不可写或未找到会话
   WRITE_FAILED = 5;          // 本地写出失败
 }
 ```
@@ -342,7 +342,7 @@ class BrokerGrpcServerTest {
             }
         };
         String name = InProcessServerBuilder.generateName();
-        BrokerGrpcServer server = new BrokerGrpcServer(service, name);
+        BrokerGrpcServer server = new BrokerGrpcServer(service, InProcessServerBuilder.forName(name));
         server.start();
         var channel = InProcessChannelBuilder.forName(name).directExecutor().build();
         var stub = BrokerDownlinkGrpc.newBlockingStub(channel);
@@ -436,7 +436,9 @@ git commit -m "feat: 下行 gRPC 服务骨架"
 package com.aiot.broker.session;
 
 import com.aiot.broker.ingress.DeliveryResultPublisher;
-import com.aiot.broker.session.SessionTestKit.*;
+import com.aiot.broker.session.SessionTestKit.InMemoryDirectory;
+import com.aiot.broker.session.SessionTestKit.RecordingEvents;
+import com.aiot.broker.session.SessionTestKit.RecordingIngress;
 import com.aiot.contract.v1.DeliveryOutcome;
 import com.aiot.contract.v1.DeliveryResult;
 import org.apache.pekko.actor.testkit.typed.javadsl.ActorTestKit;
@@ -445,8 +447,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.time.Duration;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -470,8 +472,8 @@ class SessionActorDownlinkTest {
         results = new RecordingResults();
         sink = new DownlinkSink();
         actor = KIT.spawn(SessionActor.create(session,
-            new SessionServices(new RecordingIngress(), events, new InMemoryDirectory(),
-                SessionTestKit.NODE, 2, results), sink));
+            new SessionServices(new RecordingIngress(), events, results, new InMemoryDirectory(),
+                SessionTestKit.NODE, 2), sink));
         sink.opened(actor);
     }
 
@@ -485,7 +487,7 @@ class SessionActorDownlinkTest {
         int packetId = sent.packetId();
         assertTrue(packetId >= 1 && packetId <= 65535);
 
-        actor.tell(new SessionActor.DownlinkPubAck(packetId, false));
+        actor.tell(new SessionActor.DownlinkPubAck(packetId));
         DeliveryResult result = results.take();
         assertEquals("d-1", result.getDeliveryId());
         assertEquals(DeliveryOutcome.PUBACKED, result.getOutcome());
@@ -511,7 +513,7 @@ class SessionActorDownlinkTest {
         DownlinkSink.Sent sent = sink.sent.poll(3, TimeUnit.SECONDS);
         assertNotNull(sent);
         Thread.sleep(120);
-        actor.tell(new SessionActor.DownlinkPubAck(sent.packetId(), true));
+        actor.tell(new SessionActor.DownlinkPubAck(sent.packetId()));
         DeliveryResult result = results.take();
         assertEquals(DeliveryOutcome.PUBACKED, result.getOutcome());
         assertTrue(result.getLate());
@@ -529,15 +531,15 @@ class SessionActorDownlinkTest {
         sink.writable = false;
         actor.tell(new SessionActor.DeliverDownlink("d-4", "m-4", 1, "aiot/v1/prod/tbox-01/down/req",
             new byte[]{1}, System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
-        assertEquals(DeliveryOutcome.NOT_SENT, results.take().getOutcome());
+        assertEquals(DeliveryOutcome.NOT_DELIVERED, results.take().getOutcome());
         assertTrue(sink.sent.isEmpty());
     }
 
     private static final class RecordingResults implements DeliveryResultPublisher {
         final BlockingQueue<DeliveryResult> results = new LinkedBlockingQueue<>();
-        @Override public java.util.concurrent.CompletableFuture<Void> publish(DeliveryResult result) {
+        @Override public CompletableFuture<Void> publish(DeliveryResult result) {
             results.add(result);
-            return java.util.concurrent.CompletableFuture.completedFuture(null);
+            return CompletableFuture.completedFuture(null);
         }
         DeliveryResult take() throws InterruptedException {
             DeliveryResult next = results.poll(3, TimeUnit.SECONDS);
@@ -617,12 +619,18 @@ git commit -m "feat: 下行在途与结果回流"
 package com.aiot.broker.downlink;
 
 import com.aiot.broker.cluster.NodeIdentity;
-import com.aiot.broker.session.*;
-import com.aiot.contract.v1.*;
+import com.aiot.broker.session.SessionContext;
+import com.aiot.broker.session.SessionTestKit;
+import com.aiot.contract.v1.DeliverDownlinkRequest;
+import com.aiot.contract.v1.DeliverStatus;
+import com.aiot.contract.v1.Owner;
+import com.google.protobuf.ByteString;
+import com.aiot.common.id.IdGenerator;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -630,7 +638,7 @@ class DownlinkDispatcherTest {
 
     private final SessionContext session = SessionTestKit.context("tbox-01", 17L);
     private final NodeIdentity self = SessionTestKit.NODE;
-    private final RecordingDispatcherSink sink = new RecordingDispatcherSink();
+    private final RecordingDispatcherSink sink = new RecordingDispatcherSink(session);
 
     @Test
     void ownerMismatchIsNotSentAndDoesNotReachTheSession() {
@@ -649,6 +657,22 @@ class DownlinkDispatcherTest {
     }
 
     @Test
+    void concurrentDuplicateDeliveryIsSentOnlyOnce() throws Exception {
+        DownlinkDispatcher dispatcher = new DownlinkDispatcher(self, sink, new DeliveryResultCache(8));
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var futures = java.util.stream.IntStream.range(0, 2)
+                .mapToObj(i -> pool.submit(() -> dispatcher.deliver(request("d-race", "boot-1", 17L))))
+                .toList();
+            assertEquals(DeliverStatus.ACCEPTED, futures.get(0).get().getStatus());
+            assertEquals(DeliverStatus.ACCEPTED, futures.get(1).get().getStatus());
+            assertEquals(1, sink.delivered.size());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
     void unknownDeliveryIsUnknown() {
         DownlinkDispatcher dispatcher = new DownlinkDispatcher(self, sink, new DeliveryResultCache(8));
         assertEquals(DeliverStatus.UNKNOWN, dispatcher.query("missing").getStatus());
@@ -659,15 +683,23 @@ class DownlinkDispatcherTest {
             .setDeliveryId(deliveryId).setMessageId("m-" + deliveryId)
             .setScope("prod").setEndpointId("tbox-01")
             .setOwner(Owner.newBuilder().setNodeId("broker-test").setBootId(bootId)
-                .setConnectionId(com.google.protobuf.ByteString.copyFrom(
-                    new byte[16])).setEpoch(epoch).build())
+                .setConnectionId(ByteString.copyFrom(IdGenerator.toBytes(session.connectionId())))
+                .setEpoch(epoch).build())
             .setQos(1).setTopic("aiot/v1/prod/tbox-01/down/req")
-            .setPayload(com.google.protobuf.ByteString.copyFrom(new byte[]{1}))
+            .setPayload(ByteString.copyFrom(new byte[]{1}))
             .build();
     }
 
     private static final class RecordingDispatcherSink implements DownlinkDispatcher.SessionSink {
-        final java.util.List<DeliverDownlinkRequest> delivered = new java.util.concurrent.CopyOnWriteArrayList<>();
+        private final SessionContext session;
+        final List<DeliverDownlinkRequest> delivered = new CopyOnWriteArrayList<>();
+
+        RecordingDispatcherSink(SessionContext session) { this.session = session; }
+
+        @Override public Optional<SessionContext> find(com.aiot.common.model.SessionKey key) {
+            return key.equals(session.sessionKey()) ? Optional.of(session) : Optional.empty();
+        }
+
         @Override public boolean deliver(SessionContext session, DeliverDownlinkRequest request) {
             delivered.add(request);
             return true;
@@ -733,7 +765,11 @@ git commit -m "feat: 下行归属校验与派发去重"
 // aiot-broker/src/test/java/com/aiot/broker/grpc/NodeClientTest.java
 package com.aiot.broker.grpc;
 
-import com.aiot.contract.v1.*;
+import com.aiot.contract.v1.BrokerDownlinkGrpc;
+import com.aiot.contract.v1.ForceDisconnectRequest;
+import com.aiot.contract.v1.ForceDisconnectResponse;
+import com.aiot.contract.v1.Owner;
+import com.google.protobuf.ByteString;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
@@ -745,28 +781,6 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
 class NodeClientTest {
-
-    @Test
-    void ownerMismatchReturnsFalseAndDoesNotDisconnect() throws Exception {
-        String name = InProcessServerBuilder.generateName();
-        var server = InProcessServerBuilder.forName(name).addService(new BrokerDownlinkGrpc.BrokerDownlinkImplBase() {
-            @Override public void forceDisconnect(ForceDisconnectRequest request, StreamObserver<ForceDisconnectResponse> response) {
-                response.onNext(ForceDisconnectResponse.newBuilder().setDisconnected(false).build());
-                response.onCompleted();
-            }
-        }).build().start();
-        var channel = InProcessChannelBuilder.forName(name).directExecutor().build();
-        try {
-            NodeClient client = new GrpcNodeClient(() -> channel);
-            Owner owner = Owner.newBuilder().setNodeId("a").setBootId("b")
-                .setConnectionId(com.google.protobuf.ByteString.copyFrom(new byte[16])).setEpoch(7).build();
-            assertFalse(client.forceDisconnect("node-a", "prod", "tbox-01", owner, "SUPERSEDED")
-                .get(3, TimeUnit.SECONDS));
-        } finally {
-            channel.shutdownNow().awaitTermination(3, TimeUnit.SECONDS);
-            server.shutdownNow().awaitTermination(3, TimeUnit.SECONDS);
-        }
-    }
 
     @Test
     void sendsForceDisconnectWithTheFullOwner() throws Exception {
@@ -781,13 +795,35 @@ class NodeClientTest {
         }).build().start();
         var channel = InProcessChannelBuilder.forName(name).directExecutor().build();
         try {
-            NodeClient client = new GrpcNodeClient(() -> channel);
+            NodeClient client = new GrpcNodeClient(id -> channel);
             Owner owner = Owner.newBuilder().setNodeId("a").setBootId("b")
-                .setConnectionId(com.google.protobuf.ByteString.copyFrom(new byte[16])).setEpoch(7).build();
+                .setConnectionId(ByteString.copyFrom(new byte[16])).setEpoch(7).build();
             assertTrue(client.forceDisconnect("node-a", "prod", "tbox-01", owner, "SUPERSEDED")
-                .get(3, TimeUnit.SECONDS));
+                .toCompletableFuture().get(3, TimeUnit.SECONDS));
             assertEquals("tbox-01", received.get(3, TimeUnit.SECONDS).getEndpointId());
             assertEquals(7, received.get().getOwner().getEpoch());
+        } finally {
+            channel.shutdownNow().awaitTermination(3, TimeUnit.SECONDS);
+            server.shutdownNow().awaitTermination(3, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void ownerMismatchReturnsFalseAndDoesNotDisconnect() throws Exception {
+        String name = InProcessServerBuilder.generateName();
+        var server = InProcessServerBuilder.forName(name).addService(new BrokerDownlinkGrpc.BrokerDownlinkImplBase() {
+            @Override public void forceDisconnect(ForceDisconnectRequest request, StreamObserver<ForceDisconnectResponse> response) {
+                response.onNext(ForceDisconnectResponse.newBuilder().setDisconnected(false).build());
+                response.onCompleted();
+            }
+        }).build().start();
+        var channel = InProcessChannelBuilder.forName(name).directExecutor().build();
+        try {
+            NodeClient client = new GrpcNodeClient(id -> channel);
+            Owner owner = Owner.newBuilder().setNodeId("a").setBootId("b")
+                .setConnectionId(ByteString.copyFrom(new byte[16])).setEpoch(7).build();
+            assertFalse(client.forceDisconnect("node-a", "prod", "tbox-01", owner, "SUPERSEDED")
+                .toCompletableFuture().get(3, TimeUnit.SECONDS));
         } finally {
             channel.shutdownNow().awaitTermination(3, TimeUnit.SECONDS);
             server.shutdownNow().awaitTermination(3, TimeUnit.SECONDS);
@@ -928,6 +964,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -935,18 +972,24 @@ import static org.junit.jupiter.api.Assertions.*;
 class SelfProtectionTest {
 
     @Test
-    void connectionCountAndRateLimitReadinessIndependently() {
+    void connectionCapIsEnforcedIndependentlyOfRate() {
         var clock = new MutableClock(Instant.parse("2026-12-19T00:00:00Z"));
-        SelfProtection protection = new SelfProtection(clock, 2, 1, 1024, 1024);
+        SelfProtection protection = new SelfProtection(clock, 2, 10, 1024, 1024);
         assertTrue(protection.tryConnect());
         assertTrue(protection.tryConnect());
         assertFalse(protection.tryConnect(), "connection cap");
         protection.onDisconnect();
         assertTrue(protection.tryConnect());
+    }
 
-        clock.advance(Duration.ofSeconds(2));
+    @Test
+    void connectRateIsEnforcedPerSecond() {
+        var clock = new MutableClock(Instant.parse("2026-12-19T00:00:00Z"));
+        SelfProtection protection = new SelfProtection(clock, 10, 1, 1024, 1024);
         assertTrue(protection.tryConnect());
         assertFalse(protection.tryConnect(), "connect rate cap");
+        clock.advance(Duration.ofSeconds(2));
+        assertTrue(protection.tryConnect());
     }
 
     @Test
@@ -959,6 +1002,7 @@ class SelfProtectionTest {
         assertTrue(protection.isReady());
         protection.recordKafkaInFlight(2048);
         assertFalse(protection.isReady());
+        assertFalse(protection.tryConnect(), "kafka overload must reject CONNECT");
     }
 
     private static final class MutableClock extends Clock {
@@ -966,8 +1010,9 @@ class SelfProtectionTest {
         MutableClock(Instant now) { this.now = now; }
         void advance(Duration by) { now = now.plus(by); }
         @Override public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
-        @Override public Clock withZone(java.time.ZoneId zone) { return this; }
+        @Override public Clock withZone(ZoneId zone) { return this; }
         @Override public Instant instant() { return now; }
+        @Override public long millis() { return now.toEpochMilli(); }
     }
 }
 ```
@@ -1270,13 +1315,16 @@ git commit -m "fix: 目录补偿批量与调度间隔可配置"
 package com.aiot.broker.cluster;
 
 import com.aiot.broker.directory.SessionDirectory;
+import com.aiot.broker.session.SessionContext;
 import com.aiot.common.model.SessionKey;
-import com.aiot.contract.v1.DisconnectReason;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -1284,26 +1332,51 @@ class DirectoryReconcilerTest {
 
     @Test
     void mismatchedOwnerDisconnectsTheLocalSessionWithoutWritingTheDirectory() throws Exception {
-        AtomicInteger disconnects = new AtomicInteger();
-        var local = new SessionContext(new SessionKey("prod", "tbox-01"), 7L, java.util.UUID.randomUUID(),
+        var local = new SessionContext(new SessionKey("prod", "tbox-01"), 7L, UUID.randomUUID(),
             1, "p", "r", "10.0.0.1:1", 60, true);
         SessionDirectory directory = new SessionDirectory() {
-            @Override public java.util.concurrent.CompletionStage<Registration> register(SessionKey key, java.util.UUID id) {
+            @Override public CompletionStage<Registration> register(SessionKey key, UUID id) {
                 return CompletableFuture.completedFuture(new Registration(8, "", "", ""));
             }
-            @Override public java.util.concurrent.CompletionStage<Boolean> unregister(SessionKey key, long epoch, java.util.UUID id) {
+            @Override public CompletionStage<Boolean> unregister(SessionKey key, long epoch, UUID id) {
                 return CompletableFuture.completedFuture(true);
             }
-            @Override public java.util.concurrent.CompletionStage<Optional<Owner>> lookup(SessionKey key) {
-                return CompletableFuture.completedFuture(Optional.of(new Owner("other", "boot-2", java.util.UUID.randomUUID(), 8)));
+            @Override public CompletionStage<Optional<SessionOwner>> lookup(SessionKey key) {
+                return CompletableFuture.completedFuture(Optional.of(new SessionOwner("other", "boot-2", UUID.randomUUID(), 8)));
             }
         };
-        DirectoryReconciler reconciler = new DirectoryReconciler(directory, session -> {
+        var disconnected = new java.util.concurrent.atomic.AtomicInteger();
+        DirectoryReconciler reconciler = new DirectoryReconciler(directory, (session, outcome) -> {
             assertEquals("tbox-01", session.endpointId());
-            disconnects.incrementAndGet();
+            assertEquals(DirectoryReconciler.Outcome.MISMATCH, outcome);
+            disconnected.incrementAndGet();
         });
-        reconciler.reconcile(java.util.List.of(local)).get(3, java.util.concurrent.TimeUnit.SECONDS);
-        assertEquals(1, disconnects.get());
+
+        reconciler.reconcile(List.of(local)).toCompletableFuture().get(3, TimeUnit.SECONDS);
+
+        assertEquals(1, disconnected.get());
+    }
+
+    @Test
+    void matchingOwnerKeepsTheLocalSession() throws Exception {
+        UUID connectionId = UUID.randomUUID();
+        var local = new SessionContext(new SessionKey("prod", "tbox-01"), 7L, connectionId,
+            1, "p", "r", "10.0.0.1:1", 60, true);
+        SessionDirectory directory = new SessionDirectory() {
+            @Override public CompletionStage<Registration> register(SessionKey key, UUID id) {
+                return CompletableFuture.completedFuture(new Registration(8, "", "", ""));
+            }
+            @Override public CompletionStage<Boolean> unregister(SessionKey key, long epoch, UUID id) {
+                return CompletableFuture.completedFuture(true);
+            }
+            @Override public CompletionStage<Optional<SessionOwner>> lookup(SessionKey key) {
+                return CompletableFuture.completedFuture(Optional.of(new SessionOwner("self", "boot-1", connectionId, 7)));
+            }
+        };
+        var disconnected = new java.util.concurrent.atomic.AtomicInteger();
+        new DirectoryReconciler(directory, (session, outcome) -> disconnected.incrementAndGet())
+            .reconcile(List.of(local)).toCompletableFuture().get(3, TimeUnit.SECONDS);
+        assertEquals(0, disconnected.get());
     }
 }
 ```
@@ -1361,6 +1434,8 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -1368,23 +1443,33 @@ import static org.junit.jupiter.api.Assertions.*;
 class DrainControllerTest {
 
     @Test
-    void drainsInBatchesAtTheConfiguredRate() {
+    void drainsInBatchesAtTheConfiguredRate() throws Exception {
         AtomicInteger executed = new AtomicInteger();
-        DrainController controller = new DrainController(java.util.concurrent.Executors.newSingleThreadScheduledExecutor());
-        List<Runnable> work = java.util.stream.IntStream.range(0, 5)
-            .mapToObj(i -> (Runnable) executed::incrementAndGet).toList();
-        int remaining = controller.drain(work, 2, Duration.ofSeconds(5));
-        assertEquals(0, remaining);
-        assertEquals(5, executed.get());
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            DrainController controller = new DrainController(scheduler);
+            List<Runnable> work = java.util.stream.IntStream.range(0, 5)
+                .mapToObj(i -> (Runnable) executed::incrementAndGet).toList();
+            int remaining = controller.drain(work, 2, Duration.ofSeconds(5));
+            assertEquals(0, remaining);
+            assertEquals(5, executed.get());
+        } finally {
+            scheduler.shutdownNow();
+        }
     }
 
     @Test
-    void returnsRemainingWorkWhenTheDeadlinePasses() {
-        DrainController controller = new DrainController(java.util.concurrent.Executors.newSingleThreadScheduledExecutor());
-        List<Runnable> work = java.util.stream.IntStream.range(0, 3)
-            .mapToObj(i -> (Runnable) () -> {}).toList();
-        int remaining = controller.drain(work, 1, Duration.ofMillis(10));
-        assertTrue(remaining > 0);
+    void returnsRemainingWorkWhenTheDeadlinePasses() throws Exception {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            DrainController controller = new DrainController(scheduler);
+            List<Runnable> work = java.util.stream.IntStream.range(0, 3)
+                .mapToObj(i -> (Runnable) () -> {}).toList();
+            int remaining = controller.drain(work, 1, Duration.ofMillis(10));
+            assertTrue(remaining > 0);
+        } finally {
+            scheduler.shutdownNow();
+        }
     }
 }
 ```

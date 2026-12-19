@@ -20,7 +20,7 @@
 | --- | --- |
 | 0. 架构基座与公共契约 | 见路线图，待评审 |
 | [1. `aiot-broker` 接入与上行](docs/superpowers/plans/2026-12-17-aiot-broker-access-and-uplink.md) | 已重新生成，待评审 |
-| [2. `aiot-broker` 下行与集群治理](docs/superpowers/plans/2026-12-19-aiot-broker-downlink-and-cluster.md) | 已生成，待评审 |
+| [2. `aiot-broker` 下行与集群治理](docs/superpowers/plans/2026-12-19-aiot-broker-downlink-and-cluster.md) | 已实现，待评审 |
 | 3. `aiot-bootstrap` 接入调度 | 待生成 |
 | 4. `aiot-platform` 基座与上行 | 待生成 |
 | 5. 下行、RRPC 与应用接口 | 待生成 |
