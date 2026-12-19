@@ -43,8 +43,10 @@ public class BootstrapWiringConfig {
 
     @Bean
     public BootstrapService bootstrapService(
-        DeviceRepository devices, BootstrapTokenService tokens, BootstrapProperties properties
+        DeviceRepository devices,
+        org.springframework.beans.factory.ObjectProvider<BootstrapTokenService> tokens,
+        BootstrapProperties properties
     ) {
-        return new BootstrapService(devices, tokens, properties);
+        return new BootstrapService(devices, properties, tokens::getObject);
     }
 }

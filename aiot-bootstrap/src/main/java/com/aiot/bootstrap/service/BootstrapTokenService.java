@@ -15,7 +15,7 @@ import java.time.Instant;
 import java.util.concurrent.ThreadLocalRandom;
 
 /** 按设备档案签发短期 ES256 JWT，并把公钥发布到 Redis。 */
-public final class BootstrapTokenService {
+public class BootstrapTokenService {
 
     private static final Logger log = LoggerFactory.getLogger(BootstrapTokenService.class);
 

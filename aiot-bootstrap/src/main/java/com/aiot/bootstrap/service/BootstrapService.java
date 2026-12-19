@@ -11,6 +11,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /** 换票主流程：查设备档案、核对启用状态、签发 JWT。数据库短暂不可用时用未过期缓存兜底。 */
 public final class BootstrapService {
@@ -20,16 +21,22 @@ public final class BootstrapService {
     private record CachedDevice(DeviceRecord device, Instant expiresAt) {}
 
     private final DeviceRepository devices;
-    private final BootstrapTokenService tokens;
     private final BootstrapProperties properties;
+    private final Supplier<BootstrapTokenService> tokens;
     private final ConcurrentHashMap<String, CachedDevice> cache = new ConcurrentHashMap<>();
 
     public BootstrapService(
         DeviceRepository devices, BootstrapTokenService tokens, BootstrapProperties properties
     ) {
+        this(devices, properties, () -> tokens);
+    }
+
+    public BootstrapService(
+        DeviceRepository devices, BootstrapProperties properties, Supplier<BootstrapTokenService> tokens
+    ) {
         this.devices = devices;
-        this.tokens = tokens;
         this.properties = properties;
+        this.tokens = tokens;
     }
 
     public BootstrapResponse issue(EndpointIdentity identity, Instant now) {
@@ -37,7 +44,7 @@ public final class BootstrapService {
         if (!device.enabled()) {
             throw new BootstrapException(BootstrapException.Reason.DEVICE_DISABLED);
         }
-        String jwt = tokens.issue(device, now);
+        String jwt = tokens.get().issue(device, now);
         return new BootstrapResponse(
             properties.entryHosts(), jwt, properties.jwtTtl().toSeconds(),
             properties.keepAliveSeconds(), properties.retryAfterMs(), properties.jitterMs());

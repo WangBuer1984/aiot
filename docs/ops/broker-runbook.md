@@ -157,3 +157,11 @@ redis-cli HGETALL aiot:session:prod:tbox-017
 - **停机排空**：停止接入后按 `drain-rate-per-second` 分批向存量会话发送 `BROKER_SHUTDOWN`，再关闭 Netty、Kafka 与 Redis。
 - **目录核对**：节点心跳丢失或 Redis 恢复后，只读取目录核对本地会话；归属不符或目录缺失时断开本地会话，不覆盖目录。
 - **指标**：`aiot.broker.connections`、`aiot.broker.kafka.inflight`、`aiot.broker.downlink.results{outcome}`、`aiot.broker.disconnects{reason}`；标签只用低基数维度，禁止使用 `endpointId`。
+
+## 12. 接入调度（aiot-bootstrap）
+
+- **mTLS 在入口 LB 终止**：LB 校验客户端证书链与吊销状态，剥离终端自带的 `X-Endpoint-Id`、`X-Client-Cert-Serial`，再注入校验后的值。Bootstrap 只接受来自 LB 的请求，不得暴露公网。
+- **换票**：`POST /v1/bootstrap/endpoint`，身份取自 `X-Endpoint-Id`；设备不存在或已禁用返回 403，数据库不可用且缓存失效返回 503。响应包含 `lbHosts`、`jwt`、`ttlSeconds`、`keepAliveSeconds`、`retryAfterMs`、`jitterMs`。
+- **JWT**：ES256，`exp` 为 24 小时 ± 2 小时抖动；`kid` 与公钥发布到 Redis `aiot:jwt:keys`，Broker 通过 `JwtKeyRefresher` 加载。
+- **配置**：`AIOT_ENTRY_HOSTS`、`AIOT_JWT_KID`、`AIOT_JWT_PRIVATE_KEY`、`AIOT_JWT_PUBLIC_KEY`（Base64 DER）、`AIOT_REDIS_URI`、`AIOT_DB_URL`。管理端口 `9092`。
+- **缓存**：设备档案本地缓存默认 30 秒；数据库短暂不可用时使用未过期缓存，不阻断已缓存设备换票。
