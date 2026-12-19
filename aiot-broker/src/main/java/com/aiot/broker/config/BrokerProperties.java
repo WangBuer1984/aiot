@@ -26,5 +26,7 @@ public record BrokerProperties(
     @DefaultValue("200") int qos0Burst,
     @DefaultValue("5s") Duration heartbeatInterval,
     @DefaultValue("15s") Duration heartbeatTtl,
-    @DefaultValue("2s") Duration syncInterval
+    @DefaultValue("2s") Duration syncInterval,
+    @DefaultValue("9090") int grpcPort,
+    @DefaultValue("") String advertisedGrpcAddress
 ) {}
