@@ -45,13 +45,22 @@ public final class KafkaIngressPublisher implements IngressPublisher, SessionEve
     public static final String KIND_DELIVERY = "delivery";
 
     private final EnumMap<IngressPriority, Lane> lanes = new EnumMap<>(IngressPriority.class);
+    private final Lane sessionLane;
     private final AtomicBoolean closed = new AtomicBoolean();
 
     public KafkaIngressPublisher(String bootstrapServers, int maxInFlight) {
-        this(p -> new KafkaProducer<>(producerProperties(bootstrapServers, p)), maxInFlight, 16L << 20);
+        this(p -> new KafkaProducer<>(producerProperties(bootstrapServers, p)),
+            new KafkaProducer<>(producerProperties(bootstrapServers, IngressPriority.CONTROL)),
+            maxInFlight, 16L << 20);
     }
 
     KafkaIngressPublisher(Function<IngressPriority, Producer<String, byte[]>> factory,
+                          int maxInFlight, long byteUnit) {
+        this(factory, factory.apply(IngressPriority.CONTROL), maxInFlight, byteUnit);
+    }
+
+    KafkaIngressPublisher(Function<IngressPriority, Producer<String, byte[]>> factory,
+                          Producer<String, byte[]> sessionProducer,
                           int maxInFlight, long byteUnit) {
         if (maxInFlight < 3 || byteUnit <= 0 || byteUnit > Long.MAX_VALUE / 2) {
             throw new IllegalArgumentException("need at least one slot and a byte budget per priority");
@@ -63,6 +72,8 @@ public final class KafkaIngressPublisher implements IngressPublisher, SessionEve
                 int count = realtime ? maxInFlight - 2 * quarter : quarter;
                 lanes.put(priority, new Lane(priority, count, realtime ? 2 * byteUnit : byteUnit, factory));
             }
+            // 会话事件与投递结果走独立通道（同一个 control Topic），不与设备回执争抢队列和生产者。
+            sessionLane = new Lane(IngressPriority.CONTROL, quarter, byteUnit, sessionProducer);
         } catch (RuntimeException failure) {
             try {
                 close();
@@ -129,10 +140,10 @@ public final class KafkaIngressPublisher implements IngressPublisher, SessionEve
                 new RecordHeader("eventId", event.getEventId().toByteArray())
             )
         );
-        return lanes.get(IngressPriority.CONTROL).submit(record, deadline).thenApply(receipt -> null);
+        return sessionLane.submit(record, deadline).thenApply(receipt -> null);
     }
 
-    /** 投递结果与会话事件共用 CONTROL 通道；Task 9 会把两者迁到独立通道。 */
+    /** 投递结果与会话事件共用独立通道，不占用设备回执的 CONTROL 额度。 */
     @Override
     public CompletableFuture<Void> publish(DeliveryResult event) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
@@ -147,12 +158,12 @@ public final class KafkaIngressPublisher implements IngressPublisher, SessionEve
                 header("deliveryId", event.getDeliveryId())
             )
         );
-        return lanes.get(IngressPriority.CONTROL).submit(record, deadline).thenApply(receipt -> null);
+        return sessionLane.submit(record, deadline).thenApply(receipt -> null);
     }
 
-    /** 各级排队、提交和等待回调的总条数（含会话事件）。 */
+    /** 各级排队、提交和等待回调的总条数（含会话事件与投递结果）。 */
     public int inFlight() {
-        return lanes.values().stream().mapToInt(Lane::size).sum();
+        return lanes.values().stream().mapToInt(Lane::size).sum() + sessionLane.size();
     }
 
     /** 停机前等待在途记录写完；超时后由 close() 统一失败，避免无限阻塞。 */
@@ -176,10 +187,21 @@ public final class KafkaIngressPublisher implements IngressPublisher, SessionEve
     public void close() {
         if (!closed.compareAndSet(false, true)) return;
         lanes.values().forEach(Lane::stop);
+        sessionLane.stop();
         RuntimeException failure = null;
         for (Lane lane : lanes.values()) {
             try {
                 lane.producer.close(Duration.ofSeconds(3));
+            } catch (RuntimeException e) {
+                if (failure == null) failure = e;
+                else failure.addSuppressed(e);
+            }
+        }
+        boolean sharedSessionProducer = lanes.values().stream()
+            .anyMatch(lane -> lane.producer == sessionLane.producer);
+        if (!sharedSessionProducer) {
+            try {
+                sessionLane.producer.close(Duration.ofSeconds(3));
             } catch (RuntimeException e) {
                 if (failure == null) failure = e;
                 else failure.addSuppressed(e);
@@ -200,14 +222,18 @@ public final class KafkaIngressPublisher implements IngressPublisher, SessionEve
 
         Lane(IngressPriority priority, int count, long bytes,
              Function<IngressPriority, Producer<String, byte[]>> factory) {
-            maxCount = count;
-            maxBytes = bytes;
+            this(priority, count, bytes, factory.apply(priority));
+        }
+
+        Lane(IngressPriority priority, int count, long bytes, Producer<String, byte[]> producer) {
+            this.maxCount = count;
+            this.maxBytes = bytes;
             String prefix = "kafka-ingress-" + priority.name();
             submitter = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(count),
                 Thread.ofPlatform().daemon(true).name(prefix + "-submit").factory());
             timer = new ScheduledThreadPoolExecutor(1, Thread.ofPlatform().daemon(true).name(prefix + "-timer").factory());
             timer.setRemoveOnCancelPolicy(true);
-            producer = factory.apply(priority);
+            this.producer = producer;
         }
 
         synchronized int size() {

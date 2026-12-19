@@ -4,6 +4,8 @@ package com.aiot.broker.ingress;
 import com.aiot.common.id.IdGenerator;
 import com.aiot.common.model.IngressPriority;
 import com.aiot.common.model.RawIngressEvent;
+import com.aiot.contract.v1.DeliveryOutcome;
+import com.aiot.contract.v1.DeliveryResult;
 import com.aiot.contract.v1.DisconnectReason;
 import com.aiot.contract.v1.SessionEvent;
 import com.aiot.contract.v1.SessionEventType;
@@ -113,7 +115,6 @@ class KafkaIngressPublisherTest {
             awaitHistorySize(producer, 1);
             assertEquals(1, publisher.inFlight());
             assertFalse(written.isDone());
-            assertFailure(IllegalStateException.class, publisher.publish(uplink(1, CONTROL)));
             assertFailure(IllegalStateException.class, publisher.publish(offline));
             producer.completeNext();
             written.get(5, TimeUnit.SECONDS);
@@ -145,6 +146,27 @@ class KafkaIngressPublisherTest {
     }
 
     @Test
+    void blockedControlLaneDoesNotBlockSessionEventsOrDeliveryResults() throws Exception {
+        var control = new BlockingProducer();
+        var publisher = new KafkaIngressPublisher(
+            p -> p == CONTROL ? control : autoCompletingProducer(),
+            autoCompletingProducer(), 4, 16L << 20);
+        try {
+            var reply = publisher.publish(uplink(1, CONTROL));
+            assertTrue(control.entered.await(2, TimeUnit.SECONDS));
+
+            CompletableFuture<Void> session = publisher.publish(offline());
+            CompletableFuture<Void> result = publisher.publish(deliveryResult("d-1"));
+            assertDoesNotThrow(() -> CompletableFuture.allOf(session, result).get(2, TimeUnit.SECONDS));
+            assertFalse(reply.isDone());
+            control.resume.countDown();
+            assertEquals(CONTROL.topicName(), reply.get(2, TimeUnit.SECONDS).topic());
+        } finally {
+            publisher.close();
+        }
+    }
+
+    @Test
     void bytesAreIsolatedEvenWhenCountStillHasRoom() throws Exception {
         var control = manualProducer();
         try (var publisher = new KafkaIngressPublisher(
@@ -152,8 +174,6 @@ class KafkaIngressPublisherTest {
             var first = publisher.publish(uplink(1, CONTROL, deadline(), 500));
             awaitHistorySize(control, 1);
             assertFailure(IllegalStateException.class, publisher.publish(uplink(2, CONTROL, deadline(), 500)));
-            assertFailure(IllegalStateException.class, publisher.publish(offline().toBuilder()
-                .setRemoteAddress("x".repeat(600)).build()));
             publisher.publish(uplink(3, HISTORY, deadline(), 500)).get(2, TimeUnit.SECONDS);
             control.completeNext();
             first.get(2, TimeUnit.SECONDS);
@@ -384,5 +404,12 @@ class KafkaIngressPublisherTest {
             new byte[size],
             "合成型号", "r17", IdGenerator.nextUuidV7(), deadline
         );
+    }
+
+    private static DeliveryResult deliveryResult(String id) {
+        return DeliveryResult.newBuilder()
+            .setDeliveryId(id).setMessageId("m-" + id).setScope("prod").setEndpointId("tbox-01")
+            .setOutcome(DeliveryOutcome.PUBACKED).setQos(1)
+            .setOccurredAtMs(1_797_000_000_000L).build();
     }
 }
