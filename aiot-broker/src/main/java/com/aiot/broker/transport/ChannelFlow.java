@@ -126,9 +126,9 @@ final class ChannelFlow {
             cancelChecks();
             return;
         }
-        // 节点水位可能由其他连接归还，不能只靠本连接的 Kafka 回调来唤醒。
+        // 节点水位可能由其他连接归还，不能只靠本连接的 Kafka 回调来唤醒；1 秒轮询兼顾恢复延迟与饱和期开销。
         if (resumeCheck == null) {
-            resumeCheck = ctx.executor().scheduleWithFixedDelay(this::refreshReads, 50, 50, TimeUnit.MILLISECONDS);
+            resumeCheck = ctx.executor().scheduleWithFixedDelay(this::refreshReads, 1000, 1000, TimeUnit.MILLISECONDS);
         }
         // 只有连接自身窗口被 QoS 1 占满才计时断开；节点级饱和或仅 QoS 0 积压时断开连接没有意义，
         // QoS 0 会由自己的超时计时器丢弃并归还额度。

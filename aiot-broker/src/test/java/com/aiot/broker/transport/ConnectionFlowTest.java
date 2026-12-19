@@ -10,6 +10,11 @@ import com.aiot.common.auth.DeviceJwtIssuer;
 import com.aiot.common.auth.DeviceJwtVerifier;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.mqtt.MqttConnAckMessage;
+import io.netty.handler.codec.mqtt.MqttFixedHeader;
+import io.netty.handler.codec.mqtt.MqttMessage;
+import io.netty.handler.codec.mqtt.MqttMessageBuilders;
+import io.netty.handler.codec.mqtt.MqttMessageType;
+import io.netty.handler.codec.mqtt.MqttQoS;
 import io.netty.handler.codec.mqtt.MqttPubAckMessage;
 import io.netty.handler.codec.mqtt.MqttPublishMessage;
 import io.netty.handler.timeout.IdleStateHandler;
@@ -195,7 +200,7 @@ class ConnectionFlowTest {
             assertTrue(nodeChannel.isActive(), "paused reads must not trigger KEEPALIVE_TIMEOUT");
 
             held.forEach(IngressBudget.Window.Permit::close);
-            nodeChannel.advanceTimeBy(100, TimeUnit.MILLISECONDS);
+            nodeChannel.advanceTimeBy(5, TimeUnit.SECONDS); // 退避后的下一次轮询
             nodeChannel.runScheduledPendingTasks();
             assertTrue(nodeChannel.config().isAutoRead());
             assertEquals(0, shared.inFlight(HISTORY));
@@ -286,6 +291,16 @@ class ConnectionFlowTest {
 
         assertTrue(channel.isActive(), "a stalled QoS 0 write must not close the connection");
         assertEquals(1, budget.droppedQos0());
+    }
+
+    @Test
+    void controlResponsesAreDroppedWhenChannelIsNotWritable() throws Exception {
+        connect();
+        channel.unsafe().outboundBuffer().setUserDefinedWritability(1, false);
+        channel.writeInbound(new MqttMessage(new MqttFixedHeader(MqttMessageType.PINGREQ, false, MqttQoS.AT_MOST_ONCE, false, 0)));
+        channel.runPendingTasks();
+        assertNull(channel.readOutbound());
+        assertTrue(channel.isActive());
     }
 
     @Test

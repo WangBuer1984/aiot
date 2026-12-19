@@ -121,18 +121,33 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         switch (msg.fixedHeader().messageType()) {
             case PUBLISH -> handlePublish(ctx, (MqttPublishMessage) msg);
             case SUBSCRIBE -> handleSubscribe(ctx, (MqttSubscribeMessage) msg);
-            case UNSUBSCRIBE -> ctx.writeAndFlush(
+            case UNSUBSCRIBE -> writeIfWritable(ctx,
                 MqttMessageBuilders.unsubAck()
                     .packetId(((MqttUnsubscribeMessage) msg).variableHeader().messageId())
                     .build()
             );
-            case PINGREQ -> ctx.writeAndFlush(new MqttMessage(
+            case PINGREQ -> writeIfWritable(ctx, new MqttMessage(
                 new MqttFixedHeader(MqttMessageType.PINGRESP, false, MqttQoS.AT_MOST_ONCE, false, 0)
             ));
             case DISCONNECT -> closeWith(ctx, DisconnectReason.NORMAL_DISCONNECT);
             // 第二个 CONNECT、QoS 2 流程等首版未实现的报文一律断开，不静默降级
             default -> closeWith(ctx, DisconnectReason.PROTOCOL_ERROR);
         }
+    }
+
+    /** 出站控制响应不排队：通道不可写时直接丢弃，避免无界出站积压。 */
+    private void writeIfWritable(ChannelHandlerContext ctx, MqttMessage message) {
+        if (ctx.channel().isWritable()) {
+            ctx.writeAndFlush(message);
+        }
+    }
+
+    @Override
+    public void channelWritabilityChanged(ChannelHandlerContext ctx) {
+        if (flow != null) {
+            flow.refreshReads();
+        }
+        ctx.fireChannelWritabilityChanged();
     }
 
     private void handleConnect(ChannelHandlerContext ctx, MqttConnectMessage msg) {
@@ -339,7 +354,7 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
                 subAck.addGrantedQos(MqttQoS.AT_LEAST_ONCE);
             }
         }
-        ctx.writeAndFlush(subAck.build());
+        writeIfWritable(ctx, subAck.build());
     }
 
     private void reject(ChannelHandlerContext ctx, MqttConnectReturnCode code) {
