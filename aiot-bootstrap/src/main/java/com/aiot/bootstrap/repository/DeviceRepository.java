@@ -2,26 +2,22 @@
 package com.aiot.bootstrap.repository;
 
 import com.aiot.bootstrap.domain.DeviceRecord;
-import org.springframework.jdbc.core.DataClassRowMapper;
-import org.springframework.jdbc.core.JdbcTemplate;
+import com.aiot.bootstrap.mapper.DeviceMapper;
 import org.springframework.stereotype.Repository;
 
-import java.util.List;
 import java.util.Optional;
 
+/** 兼容层：实际查询由 MyBatis-Plus XML mapper 完成。 */
 @Repository
 public class DeviceRepository {
 
-    private final JdbcTemplate jdbc;
+    private final DeviceMapper mapper;
 
-    public DeviceRepository(JdbcTemplate jdbc) {
-        this.jdbc = jdbc;
+    public DeviceRepository(DeviceMapper mapper) {
+        this.mapper = mapper;
     }
 
     public Optional<DeviceRecord> find(String endpointId) {
-        List<DeviceRecord> rows = jdbc.query(
-            "SELECT endpoint_id, product_id, product_revision, scope, enabled FROM device WHERE endpoint_id = ?",
-            new DataClassRowMapper<>(DeviceRecord.class), endpointId);
-        return rows.stream().findFirst();
+        return mapper.find(endpointId);
     }
 }

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.aiot.bootstrap.mapper.DeviceMapper">
+
+    <resultMap id="deviceMap" type="com.aiot.bootstrap.domain.DeviceRecord">
+        <constructor>
+            <arg column="endpoint_id" javaType="java.lang.String"/>
+            <arg column="product_id" javaType="java.lang.String"/>
+            <arg column="product_revision" javaType="java.lang.String"/>
+            <arg column="scope" javaType="java.lang.String"/>
+            <arg column="enabled" javaType="boolean"/>
+        </constructor>
+    </resultMap>
+
+    <select id="find" resultMap="deviceMap">
+        SELECT endpoint_id, product_id, product_revision, scope, enabled
+        FROM device
+        WHERE endpoint_id = #{endpointId}
+    </select>
+
+    <insert id="insertForTest">
+        INSERT INTO device(endpoint_id, product_id, product_revision, scope, enabled)
+        VALUES (#{endpointId}, #{productId}, #{productRevision}, #{scope}, #{enabled})
+    </insert>
+</mapper>

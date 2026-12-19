@@ -3,7 +3,7 @@ package com.aiot.bootstrap.service;
 
 import com.aiot.bootstrap.config.BootstrapProperties;
 import com.aiot.bootstrap.domain.DeviceRecord;
-import com.aiot.bootstrap.repository.DeviceRepository;
+import com.aiot.bootstrap.mapper.DeviceMapper;
 import com.aiot.bootstrap.web.EndpointIdentity;
 import org.junit.jupiter.api.Test;
 
@@ -23,7 +23,7 @@ class BootstrapServiceTest {
 
     @Test
     void disabledDeviceIsRejectedBeforeTokenIssuance() {
-        DeviceRepository devices = mock(DeviceRepository.class);
+        DeviceMapper devices = mock(DeviceMapper.class);
         when(devices.find("tbox-017")).thenReturn(Optional.of(
             new DeviceRecord("tbox-017", "p1", "r1", "prod", false)));
         BootstrapTokenService tokens = mock(BootstrapTokenService.class);
@@ -38,7 +38,7 @@ class BootstrapServiceTest {
 
     @Test
     void databaseFailureFallsBackToUnexpiredCache() {
-        DeviceRepository devices = mock(DeviceRepository.class);
+        DeviceMapper devices = mock(DeviceMapper.class);
         when(devices.find("tbox-017"))
             .thenReturn(Optional.of(new DeviceRecord("tbox-017", "p1", "r1", "prod", true)))
             .thenThrow(new RuntimeException("db down"));
@@ -55,7 +55,7 @@ class BootstrapServiceTest {
 
     @Test
     void missingDeviceIsRejected() {
-        DeviceRepository devices = mock(DeviceRepository.class);
+        DeviceMapper devices = mock(DeviceMapper.class);
         when(devices.find("missing")).thenReturn(Optional.empty());
         BootstrapService service = new BootstrapService(devices, mock(BootstrapTokenService.class), properties);
 

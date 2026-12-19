@@ -43,6 +43,11 @@
             <artifactId>lettuce-core</artifactId>
         </dependency>
         <dependency>
+            <groupId>com.baomidou</groupId>
+            <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
+            <version>3.5.16</version>
+        </dependency>
+        <dependency>
             <groupId>com.aiot</groupId>
             <artifactId>aiot-common</artifactId>
             <version>${project.version}</version>

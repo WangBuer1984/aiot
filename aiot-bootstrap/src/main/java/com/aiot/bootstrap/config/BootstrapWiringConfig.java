@@ -1,7 +1,7 @@
 // aiot-bootstrap/src/main/java/com/aiot/bootstrap/config/BootstrapWiringConfig.java
 package com.aiot.bootstrap.config;
 
-import com.aiot.bootstrap.repository.DeviceRepository;
+import com.aiot.bootstrap.mapper.DeviceMapper;
 import com.aiot.bootstrap.service.BootstrapService;
 import com.aiot.bootstrap.service.BootstrapTokenService;
 import com.aiot.bootstrap.service.JwtKeyPublisher;
@@ -58,7 +58,7 @@ public class BootstrapWiringConfig {
 
     @Bean
     public BootstrapService bootstrapService(
-        DeviceRepository devices,
+        DeviceMapper devices,
         org.springframework.beans.factory.ObjectProvider<BootstrapTokenService> tokens,
         BootstrapProperties properties
     ) {

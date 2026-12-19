@@ -2,10 +2,10 @@
 package com.aiot.bootstrap.repository;
 
 import com.aiot.bootstrap.domain.DeviceRecord;
+import com.aiot.bootstrap.mapper.DeviceMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -29,12 +29,12 @@ class DeviceRepositoryTest {
     }
 
     @Autowired DeviceRepository devices;
-    @Autowired JdbcTemplate jdbc;
+    @Autowired DeviceMapper mapper;
 
     @Test
-    void findsEnabledAndDisabledDevices() {
-        jdbc.update("INSERT INTO device(endpoint_id, product_id, product_revision, scope) VALUES ('tbox-017','p1','r1','prod')");
-        jdbc.update("INSERT INTO device(endpoint_id, product_id, product_revision, scope, enabled) VALUES ('tbox-018','p1','r1','prod', false)");
+    void findsEnabledAndDisabledDevicesThroughMapper() {
+        mapper.insertForTest("tbox-017", "p1", "r1", "prod", true);
+        mapper.insertForTest("tbox-018", "p1", "r1", "prod", false);
 
         DeviceRecord enabled = devices.find("tbox-017").orElseThrow();
         assertTrue(enabled.enabled());

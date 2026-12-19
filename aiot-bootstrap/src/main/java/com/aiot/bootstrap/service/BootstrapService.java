@@ -3,7 +3,7 @@ package com.aiot.bootstrap.service;
 
 import com.aiot.bootstrap.config.BootstrapProperties;
 import com.aiot.bootstrap.domain.DeviceRecord;
-import com.aiot.bootstrap.repository.DeviceRepository;
+import com.aiot.bootstrap.mapper.DeviceMapper;
 import com.aiot.bootstrap.web.BootstrapResponse;
 import com.aiot.bootstrap.web.EndpointIdentity;
 import org.slf4j.Logger;
@@ -20,19 +20,19 @@ public final class BootstrapService {
 
     private record CachedDevice(DeviceRecord device, Instant expiresAt) {}
 
-    private final DeviceRepository devices;
+    private final DeviceMapper devices;
     private final BootstrapProperties properties;
     private final Supplier<BootstrapTokenService> tokens;
     private final ConcurrentHashMap<String, CachedDevice> cache = new ConcurrentHashMap<>();
 
     public BootstrapService(
-        DeviceRepository devices, BootstrapTokenService tokens, BootstrapProperties properties
+        DeviceMapper devices, BootstrapTokenService tokens, BootstrapProperties properties
     ) {
         this(devices, properties, () -> tokens);
     }
 
     public BootstrapService(
-        DeviceRepository devices, BootstrapProperties properties, Supplier<BootstrapTokenService> tokens
+        DeviceMapper devices, BootstrapProperties properties, Supplier<BootstrapTokenService> tokens
     ) {
         this.devices = devices;
         this.properties = properties;

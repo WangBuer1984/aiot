@@ -8,6 +8,11 @@ spring:
   flyway:
     enabled: true
 
+mybatis-plus:
+  mapper-locations: classpath:mapper/*.xml
+  configuration:
+    map-underscore-to-camel-case: true
+
 aiot:
   bootstrap:
     entry-hosts: ${AIOT_ENTRY_HOSTS:lb.example.com:8883}

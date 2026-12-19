@@ -6,7 +6,7 @@
 
 **Architecture:** `aiot-platform` 是一个 Spring Boot 无状态制品，进程内分 `protocol`、`core`、`router`、`openapi` 四块。三级接入 Topic 各自独立消费池；每条 Kafka 记录带 `productId`/`productRevision`，平台按记录头选择不可变的产品修订快照解码，不按当前版本猜。解码结果经 `aiot-router` 写入 `aiot.uplink.{product}.v1`；会话事件按 `eventId` 去重、按 `connectionId` 合并为连接记录。PostgreSQL 只存控制面元数据与历史，Broker 不连接。
 
-**Tech Stack:** Java 25、Maven 3.9+、Spring Boot 4.0.10（Web、Actuator）、MyBatis-Plus 3.5.3（XML mapper 位于 `resources/mapper/`）、PostgreSQL 16、Flyway、Kafka 客户端 4.4.0、Lettuce、Protobuf 4.37.0、Testcontainers。
+**Tech Stack:** Java 25、Maven 3.9+、Spring Boot 4.0.10（Web、Actuator）、MyBatis-Plus 3.5.16（Boot 3 starter + 显式 SqlSessionFactory，XML mapper 位于 `resources/mapper/`）、PostgreSQL 16、Flyway、Kafka 客户端 4.4.0、Lettuce、Protobuf 4.37.0、Testcontainers。
 
 **Spec:** `docs/superpowers/specs/2026-12-17-aiot-architecture-design.md`（2.3、3.3、4、5.2 第 6 条、7.1、8.3）
 
@@ -22,7 +22,7 @@
 - 帧长上限、流式有界解压、死信 Topic 是硬性护栏；解码结果使用紧凑基本类型数组，不逐点创建对象。
 - 对外 Topic 固定为 `aiot.uplink.{product}.v1`、`aiot.presence.v1`、`aiot.receipts.v1`；不提供动态订阅或字段投影。
 - 指标只用低基数标签，禁止 `endpointId` 作为标签。
-- 生产数据访问统一使用 MyBatis-Plus 3.5.3，Mapper 接口加 `src/main/resources/mapper/*.xml`；不新增 `JdbcTemplate` 生产代码。测试夹具也优先使用 Mapper。
+- 生产数据访问统一使用 MyBatis-Plus（Boot 3 starter 3.5.16），Mapper 接口加 `src/main/resources/mapper/*.xml`；不新增 `JdbcTemplate` 生产代码。测试夹具也优先使用 Mapper。
 
 ## Review Focus
 
@@ -131,8 +131,8 @@ Expected: FAIL，模块或迁移不存在。
 ```xml
 <dependency>
     <groupId>com.baomidou</groupId>
-    <artifactId>mybatis-plus-boot-starter</artifactId>
-    <version>3.5.3</version>
+    <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
+    <version>3.5.16</version>
 </dependency>
 ```
 
@@ -145,7 +145,7 @@ mybatis-plus:
     map-underscore-to-camel-case: true
 ```
 
-Task 1 的迁移测试会顺带验证 MyBatis-Plus 与 Spring Boot 4 的兼容性；若 3.5.3 的 Boot 自动配置不可用，执行者应记录裁决并改用本地可用的 `mybatis-plus-spring-boot3-starter:3.5.16`，保留同一套 XML mapper。
+MyBatis-Plus 3.5.3 与 Spring Boot 4/Spring 7 不兼容（`factoryBeanObjectType` 类型错误，已由计划的回退方案验证）。计划固定使用 `mybatis-plus-spring-boot3-starter:3.5.16`，并在 `config/MyBatisConfig.java` 中显式装配 `SqlSessionFactory` 与 `SqlSessionTemplate`，因为 Boot 4 下该 starter 的自动配置不生效；XML mapper 不变。
 
 `V2__product_connection.sql` 使用上面的表定义；`matrix_json`/`mapping_json` 为 `JSONB`。
 
