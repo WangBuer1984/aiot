@@ -1,0 +1,30 @@
+spring:
+  application:
+    name: aiot-bootstrap
+  datasource:
+    url: ${AIOT_DB_URL:jdbc:postgresql://127.0.0.1:5432/aiot}
+    username: ${AIOT_DB_USER:aiot}
+    password: ${AIOT_DB_PASSWORD:aiot}
+  flyway:
+    enabled: true
+
+aiot:
+  bootstrap:
+    entry-hosts: ${AIOT_ENTRY_HOSTS:lb.example.com:8883}
+    jwt-ttl: 24h
+    jwt-jitter: 2h
+    jwt-kid: ${AIOT_JWT_KID:k1}
+    jwt-private-key: ${AIOT_JWT_PRIVATE_KEY:}
+    redis-uri: ${AIOT_REDIS_URI:redis://127.0.0.1:6379}
+    keep-alive-seconds: 60
+    retry-after-ms: 1000
+    jitter-ms: 500
+    cache-ttl: 30s
+
+management:
+  server:
+    port: 9092
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus

@@ -20,6 +20,7 @@
         <module>aiot-common</module>
         <module>aiot-contract</module>
         <module>aiot-broker</module>
+        <module>aiot-bootstrap</module>
     </modules>
 
     <properties>
