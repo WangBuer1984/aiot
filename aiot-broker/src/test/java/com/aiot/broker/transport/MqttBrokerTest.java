@@ -83,7 +83,7 @@ class MqttBrokerTest {
         verifier.replaceKeys(Map.of("k1", (ECPublicKey) keyPair.getPublic()));
 
         system = ActorSystem.create(
-            SessionSupervisor.create(new SessionServices(ingress, events, directory, SessionTestKit.NODE, 16)),
+            SessionSupervisor.create(new SessionServices(ingress, events, new SessionTestKit.RecordingResults(), directory, SessionTestKit.NODE, 16)),
             "mqtt-broker-test"
         );
         services = new ConnectionServices(

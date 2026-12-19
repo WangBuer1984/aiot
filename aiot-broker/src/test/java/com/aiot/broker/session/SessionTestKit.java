@@ -3,10 +3,12 @@ package com.aiot.broker.session;
 
 import com.aiot.broker.cluster.NodeIdentity;
 import com.aiot.broker.directory.SessionDirectory;
+import com.aiot.broker.ingress.DeliveryResultPublisher;
 import com.aiot.broker.ingress.IngressPublisher;
 import com.aiot.broker.ingress.SessionEventPublisher;
 import com.aiot.common.model.RawIngressEvent;
 import com.aiot.common.model.SessionKey;
+import com.aiot.contract.v1.DeliveryResult;
 import com.aiot.contract.v1.DisconnectReason;
 import com.aiot.contract.v1.SessionEvent;
 import org.apache.pekko.actor.typed.ActorRef;
@@ -126,6 +128,16 @@ public final class SessionTestKit {
         }
     }
 
+    public static final class RecordingResults implements DeliveryResultPublisher {
+        public final BlockingQueue<DeliveryResult> results = new LinkedBlockingQueue<>();
+
+        @Override
+        public CompletableFuture<Void> publish(DeliveryResult result) {
+            results.add(result);
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+
     public static final class RecordingSink implements SessionActor.OutboundFrameSink {
         public final BlockingQueue<Integer> pubAcks = new LinkedBlockingQueue<>();
         public final BlockingQueue<DisconnectReason> closes = new LinkedBlockingQueue<>();
@@ -140,6 +152,16 @@ public final class SessionTestKit {
         @Override
         public boolean isOpen() {
             return open.get();
+        }
+
+        @Override
+        public boolean isWritable() {
+            return true;
+        }
+
+        @Override
+        public boolean publishDownlink(int packetId, int qos, String topic, byte[] payload) {
+            return false;
         }
 
         @Override

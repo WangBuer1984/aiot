@@ -4,6 +4,8 @@ package com.aiot.broker.session;
 import com.aiot.common.id.IdGenerator;
 import com.aiot.common.model.IngressPriority;
 import com.aiot.common.model.RawIngressEvent;
+import com.aiot.contract.v1.DeliveryOutcome;
+import com.aiot.contract.v1.DeliveryResult;
 import com.aiot.contract.v1.DisconnectReason;
 import com.aiot.contract.v1.SessionEvent;
 import com.aiot.contract.v1.SessionEventType;
@@ -19,6 +21,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * 一条连接对应一个 SessionActor，连接结束即销毁，不保留任何跨连接状态。
@@ -28,7 +32,21 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
 
     private static final Logger log = LoggerFactory.getLogger(SessionActor.class);
 
-    public sealed interface Command permits InboundPublish, Persisted, DisconnectRequested {}
+    public sealed interface Command permits InboundPublish, Persisted, DisconnectRequested,
+        DeliverDownlink, DownlinkPubAck, DownlinkWriteFailed {}
+
+    public record DeliverDownlink(
+        String deliveryId,
+        String messageId,
+        int qos,
+        String topic,
+        byte[] payload,
+        long deadlineNanos
+    ) implements Command {}
+
+    public record DownlinkPubAck(int packetId, boolean late) implements Command {}
+
+    public record DownlinkWriteFailed(int packetId, String reason) implements Command {}
 
     /** 本连接内独立的准入票号；MQTT Packet ID 可重用，不能拿来索引额度。 */
     public record Delivery(long ticket, Integer packetId, long deadlineNanos) {
@@ -56,7 +74,9 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
     public interface OutboundFrameSink {
         void opened(ActorRef<Command> ref);
         boolean isOpen();
+        boolean isWritable();
         void complete(Delivery delivery, boolean success);
+        boolean publishDownlink(int packetId, int qos, String topic, byte[] payload);
         void closeConnection(DisconnectReason reason);
     }
 
@@ -64,7 +84,11 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
     private final SessionServices services;
     private final OutboundFrameSink outboundSink;
     private final OrderedAckTracker<Delivery> ackTracker;
+    private final DownlinkTracker downlinkTracker = new DownlinkTracker();
+    private final Map<Integer, PendingDownlink> downlinks = new HashMap<>();
     private long qos0Seq = 0L;
+
+    private record PendingDownlink(String deliveryId, String messageId, int qos, long deadlineNanos) {}
     // 未经 DisconnectRequested 就被停止，只可能是 Broker 进程退出
     private DisconnectReason closeReason = DisconnectReason.BROKER_SHUTDOWN;
 
@@ -97,6 +121,9 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
             .onMessage(InboundPublish.class, this::onInboundPublish)
             .onMessage(Persisted.class, this::onPersisted)
             .onMessage(DisconnectRequested.class, this::onDisconnect)
+            .onMessage(DeliverDownlink.class, this::onDeliverDownlink)
+            .onMessage(DownlinkPubAck.class, this::onDownlinkPubAck)
+            .onMessage(DownlinkWriteFailed.class, this::onDownlinkWriteFailed)
             .onSignal(PostStop.class, signal -> onPostStop())
             .build();
     }
@@ -176,6 +203,76 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
         return this;
     }
 
+    private Behavior<Command> onDeliverDownlink(DeliverDownlink msg) {
+        if (!outboundSink.isOpen() || System.nanoTime() > msg.deadlineNanos()) {
+            publishResult(msg.deliveryId(), msg.messageId(), msg.qos(), DeliveryOutcome.NOT_DELIVERED, false, "");
+            return this;
+        }
+        if (!outboundSink.isWritable()) {
+            publishResult(msg.deliveryId(), msg.messageId(), msg.qos(), DeliveryOutcome.NOT_DELIVERED, false, "not-writable");
+            return this;
+        }
+        if (msg.qos() == 0) {
+            boolean written = outboundSink.publishDownlink(0, 0, msg.topic(), msg.payload());
+            publishResult(msg.deliveryId(), msg.messageId(), 0,
+                written ? DeliveryOutcome.SENT_UNCONFIRMED : DeliveryOutcome.WRITE_FAILED, false, "");
+            return this;
+        }
+        int packetId;
+        try {
+            packetId = downlinkTracker.acquire();
+        } catch (IllegalStateException exhausted) {
+            publishResult(msg.deliveryId(), msg.messageId(), 1, DeliveryOutcome.NOT_DELIVERED, false, "packet-ids-exhausted");
+            return this;
+        }
+        if (!outboundSink.publishDownlink(packetId, 1, msg.topic(), msg.payload())) {
+            downlinkTracker.release(packetId);
+            publishResult(msg.deliveryId(), msg.messageId(), 1, DeliveryOutcome.WRITE_FAILED, false, "");
+            return this;
+        }
+        downlinks.put(packetId, new PendingDownlink(msg.deliveryId(), msg.messageId(), 1, msg.deadlineNanos()));
+        return this;
+    }
+
+    private Behavior<Command> onDownlinkPubAck(DownlinkPubAck msg) {
+        PendingDownlink pending = downlinks.remove(msg.packetId());
+        if (pending == null) return this;
+        downlinkTracker.release(msg.packetId());
+        publishResult(pending.deliveryId(), pending.messageId(), pending.qos(), DeliveryOutcome.PUBACKED, msg.late(), "");
+        return this;
+    }
+
+    private Behavior<Command> onDownlinkWriteFailed(DownlinkWriteFailed msg) {
+        PendingDownlink pending = downlinks.remove(msg.packetId());
+        if (pending == null) return this;
+        downlinkTracker.release(msg.packetId());
+        publishResult(pending.deliveryId(), pending.messageId(), pending.qos(), DeliveryOutcome.WRITE_FAILED, false, msg.reason());
+        return this;
+    }
+
+    private void publishResult(
+        String deliveryId, String messageId, int qos, DeliveryOutcome outcome, boolean late, String reason
+    ) {
+        DeliveryResult result = DeliveryResult.newBuilder()
+            .setDeliveryId(deliveryId)
+            .setMessageId(messageId)
+            .setScope(session.sessionKey().scope())
+            .setEndpointId(session.endpointId())
+            .setOutcome(outcome)
+            .setQos(qos)
+            .setOccurredAtMs(System.currentTimeMillis())
+            .setReason(reason == null ? "" : reason)
+            .setLate(late)
+            .build();
+        try {
+            services.results().publish(result).whenComplete((ok, err) -> {
+                if (err != null) log.error("Delivery result write failed: {}", deliveryId, err);
+            });
+        } catch (RuntimeException rejected) {
+            log.error("Delivery result write rejected: {}", deliveryId, rejected);
+        }
+    }
+
     private Behavior<Command> onDisconnect(DisconnectRequested msg) {
         if (!session.equals(msg.session())) {
             return this;
@@ -189,6 +286,10 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
     }
 
     private Behavior<Command> onPostStop() {
+        downlinks.forEach((packetId, pending) ->
+            publishResult(pending.deliveryId(), pending.messageId(), pending.qos(),
+                DeliveryOutcome.UNACKED_ON_DISCONNECT, false, ""));
+        downlinks.clear();
         outboundSink.closeConnection(closeReason);
         publishSessionEvent(baseEvent(SessionEventType.OFFLINE).setReason(closeReason).build());
         services.unregister(session);

@@ -13,6 +13,7 @@ import com.aiot.common.model.IngressPriority;
 import com.aiot.common.model.SessionKey;
 import com.aiot.contract.v1.DisconnectReason;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
@@ -423,6 +424,29 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         @Override
         public boolean isOpen() {
             return open.get();
+        }
+
+        @Override
+        public boolean isWritable() {
+            ChannelHandlerContext bound = ctx;
+            return bound != null && bound.channel().isActive() && bound.channel().isWritable();
+        }
+
+        @Override
+        public boolean publishDownlink(int packetId, int qos, String topic, byte[] payload) {
+            ChannelHandlerContext bound = ctx;
+            if (bound == null || !bound.channel().isActive() || !bound.channel().isWritable()) {
+                return false;
+            }
+            var builder = MqttMessageBuilders.publish()
+                .topicName(topic)
+                .qos(qos >= 1 ? MqttQoS.AT_LEAST_ONCE : MqttQoS.AT_MOST_ONCE)
+                .payload(Unpooled.wrappedBuffer(payload));
+            if (qos >= 1) {
+                builder.messageId(packetId);
+            }
+            bound.writeAndFlush(builder.build());
+            return true;
         }
 
         @Override

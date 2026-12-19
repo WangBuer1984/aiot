@@ -104,7 +104,7 @@ public class BrokerRuntime implements SmartLifecycle {
         publisher = new KafkaIngressPublisher(properties.kafkaBootstrapServers(), properties.kafkaMaxInFlight());
         actorSystem = ActorSystem.create(
             SessionSupervisor.create(new SessionServices(
-                publisher, publisher, directory, node, properties.maxInFlightPerSession()
+                publisher, publisher, publisher, directory, node, properties.maxInFlightPerSession()
             )),
             "aiot-broker"
         );

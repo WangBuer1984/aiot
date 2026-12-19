@@ -4,6 +4,7 @@ package com.aiot.broker.session;
 import com.aiot.broker.session.SessionTestKit.InMemoryDirectory;
 import com.aiot.broker.session.SessionTestKit.ManualIngress;
 import com.aiot.broker.session.SessionTestKit.RecordingEvents;
+import com.aiot.broker.session.SessionTestKit.RecordingResults;
 import com.aiot.broker.session.SessionTestKit.RecordingSink;
 import com.aiot.common.model.IngressPriority;
 import com.aiot.common.id.IdGenerator;
@@ -47,7 +48,7 @@ class SessionActorTest {
         sink = new RecordingSink();
         actor = testKit.spawn(SessionActor.create(
             session,
-            new SessionServices(ingress, events, directory, SessionTestKit.NODE, 2),
+            new SessionServices(ingress, events, new RecordingResults(), directory, SessionTestKit.NODE, 2),
             sink
         ));
     }

@@ -4,6 +4,7 @@ package com.aiot.broker.session;
 import com.aiot.broker.session.SessionTestKit.InMemoryDirectory;
 import com.aiot.broker.session.SessionTestKit.ManualIngress;
 import com.aiot.broker.session.SessionTestKit.RecordingEvents;
+import com.aiot.broker.session.SessionTestKit.RecordingResults;
 import com.aiot.broker.session.SessionTestKit.RecordingSink;
 import com.aiot.contract.v1.DisconnectReason;
 import com.aiot.contract.v1.SessionEvent;
@@ -39,7 +40,7 @@ class SessionSupervisorTest {
         events = new RecordingEvents();
         directory = new InMemoryDirectory();
         supervisor = testKit.spawn(SessionSupervisor.create(
-            new SessionServices(ingress, events, directory, SessionTestKit.NODE, 16)
+            new SessionServices(ingress, events, new RecordingResults(), directory, SessionTestKit.NODE, 16)
         ));
     }
 

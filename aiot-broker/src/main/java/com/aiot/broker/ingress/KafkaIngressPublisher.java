@@ -5,6 +5,7 @@ import com.aiot.common.id.IdGenerator;
 import com.aiot.common.model.IngressPriority;
 import com.aiot.common.model.PartitionKeys;
 import com.aiot.common.model.RawIngressEvent;
+import com.aiot.contract.v1.DeliveryResult;
 import com.aiot.contract.v1.SessionEvent;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.Producer;
@@ -37,10 +38,11 @@ import java.util.function.Function;
  * 上行原帧与会话事件的 Kafka 首写。记录头 kind 区分两类记录：uplink 的值是终端原始字节，
  * session 的值是 SessionEvent 的 Protobuf 编码。
  */
-public final class KafkaIngressPublisher implements IngressPublisher, SessionEventPublisher, AutoCloseable {
+public final class KafkaIngressPublisher implements IngressPublisher, SessionEventPublisher, DeliveryResultPublisher, AutoCloseable {
 
     public static final String KIND_UPLINK = "uplink";
     public static final String KIND_SESSION = "session";
+    public static final String KIND_DELIVERY = "delivery";
 
     private final EnumMap<IngressPriority, Lane> lanes = new EnumMap<>(IngressPriority.class);
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -125,6 +127,24 @@ public final class KafkaIngressPublisher implements IngressPublisher, SessionEve
             List.of(
                 header("kind", KIND_SESSION),
                 new RecordHeader("eventId", event.getEventId().toByteArray())
+            )
+        );
+        return lanes.get(IngressPriority.CONTROL).submit(record, deadline).thenApply(receipt -> null);
+    }
+
+    /** 投递结果与会话事件共用 CONTROL 通道；Task 9 会把两者迁到独立通道。 */
+    @Override
+    public CompletableFuture<Void> publish(DeliveryResult event) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        ProducerRecord<String, byte[]> record = new ProducerRecord<>(
+            IngressPriority.CONTROL.topicName(),
+            null,
+            event.getOccurredAtMs(),
+            PartitionKeys.of(event.getScope(), event.getEndpointId()),
+            event.toByteArray(),
+            List.of(
+                header("kind", KIND_DELIVERY),
+                header("deliveryId", event.getDeliveryId())
             )
         );
         return lanes.get(IngressPriority.CONTROL).submit(record, deadline).thenApply(receipt -> null);

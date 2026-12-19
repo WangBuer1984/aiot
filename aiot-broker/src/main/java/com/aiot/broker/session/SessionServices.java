@@ -3,6 +3,7 @@ package com.aiot.broker.session;
 
 import com.aiot.broker.cluster.NodeIdentity;
 import com.aiot.broker.directory.SessionDirectory;
+import com.aiot.broker.ingress.DeliveryResultPublisher;
 import com.aiot.broker.ingress.IngressPublisher;
 import com.aiot.broker.ingress.SessionEventPublisher;
 import org.slf4j.Logger;
@@ -11,6 +12,7 @@ import org.slf4j.LoggerFactory;
 public record SessionServices(
     IngressPublisher ingress,
     SessionEventPublisher events,
+    DeliveryResultPublisher results,
     SessionDirectory directory,
     NodeIdentity node,
     int maxInFlightPerSession
