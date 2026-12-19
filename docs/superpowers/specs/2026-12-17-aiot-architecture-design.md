@@ -16,7 +16,7 @@ V1.4 保留单企业、三个部署单元、Kafka 24 小时保留及两种演示
 | --- | --- |
 | 已确定 | 单企业内部使用。`scope` 只表示环境，`endpointId` 在环境内唯一。设备 JWT、会话事件和 Kafka 分区键不含租户字段。业务应用仍各有身份、权限、配额与审计记录。 |
 | 已确定 | 生产 Kafka 集群至少 3 个 Kafka Broker，平台 Topic 统一 3 副本、保留 24 小时。长期保存由企业数据平台负责。集群参数见 5.2，容量算例见第 9 节。 |
-| 已确定 | 纯 Java 技术栈，车云专用 `aiot-broker`，Java 25 LTS、Netty、Apache Pekko Typed（只用于 Broker 会话）；终端先请求 HTTPS 调度接口，用一机一证的根身份（mTLS）换取 MQTT 入口域名与短期 JWT，Broker 本地验签建连；上行原帧分级首写 Kafka；MQTT 载荷格式按产品声明，T-Box 沿用由车载 CAN 报文组成的厂商十六进制帧，充电桩、换电站等其余终端统一使用平台定义的 Protobuf 协议，两种格式解码后输出同一套标准信号；下行支持 QoS 0、QoS 1 与应用层重试；全局消息 ID 统一采用本地生成的 UUIDv7。 |
+| 已确定 | 纯 Java 技术栈，车云专用 `aiot-broker`，Java 25 LTS、Netty、Apache Pekko Typed（只用于 Broker 会话）；终端先请求 HTTPS 调度接口，用一机一证的根身份（mTLS，由入口负载均衡终止）换取 MQTT 入口域名与短期 JWT，Broker 本地验签建连；上行原帧分级首写 Kafka；MQTT 载荷格式按产品声明，T-Box 沿用由车载 CAN 报文组成的厂商十六进制帧，充电桩、换电站等其余终端统一使用平台定义的 Protobuf 协议，两种格式解码后输出同一套标准信号；下行支持 QoS 0、QoS 1 与应用层重试；全局消息 ID 统一采用本地生成的 UUIDv7。 |
 | 已确定 | 首版的协议插件以演示形式提供：一个演示用的厂商十六进制帧插件和一个演示用的 Protobuf 插件，用来跑通平台主链路。真实协议（含首款 T-Box）的详细编解码在首版之后单独实现，届时新增插件和产品修订，平台其余部分不改。 |
 | 已确定 | 首版七项 P0：设备影子、同步请求响应（RRPC）、远程配置、批量设备任务、OTA 通信、文件传输、NTP 时间同步。 |
 | 已确定 | 首版三个部署单元：`aiot-broker`、`aiot-platform`、`aiot-bootstrap`。平台侧无状态，状态只存在于 Kafka、PostgreSQL 和 Redis/Valkey。 |
@@ -138,12 +138,12 @@ flowchart LR
 
     subgraph L2["入口层"]
         direction LR
-        E1["MQTT 入口<br/>四层负载均衡"] ~~~ E2["接入调度入口<br/>HTTPS + mTLS"] ~~~ E3["OpenAPI 入口<br/>HTTPS"]
+        E1["MQTT 入口<br/>四层负载均衡"] ~~~ E2["接入调度入口<br/>HTTPS + mTLS（LB 终止）"] ~~~ E3["OpenAPI 入口<br/>HTTPS"]
     end
 
     subgraph L3["接入层"]
         direction LR
-        B["aiot-broker<br/>Netty MQTT 3.1.1<br/>Pekko Typed 会话"] ~~~ BS["aiot-bootstrap<br/>根身份校验<br/>ES256 签发"]
+        B["aiot-broker<br/>Netty MQTT 3.1.1<br/>Pekko Typed 会话"] ~~~ BS["aiot-bootstrap<br/>校验 LB 身份头<br/>ES256 签发"]
     end
 
     subgraph L4["消息层：Kafka"]
@@ -179,7 +179,7 @@ flowchart LR
 | 对象存储 | 对象存储服务 | `aiot-platform` 签发地址，终端经 HTTPS 访问 | 固件包、日志等大文件，经限流签发的短时 URL 访问 |
 | 内部契约 | Protobuf、gRPC | `aiot-platform` 到 `aiot-broker` | 内部统一用 Protobuf，与终端的 Protobuf 协议分开定义；业务 RPC 只有下行投递、投递核查与强制断连 |
 | 应用接口 | HTTPS OpenAPI、Kafka Topic | 业务应用 | 下发走 OpenAPI，接收走对外 Topic 加 Kafka ACL |
-| 身份与安全 | X.509 一机一证、ES256 JWT | 终端建连 | 根身份经 mTLS 换取短期 JWT，Broker 本地验签 |
+| 身份与安全 | X.509 一机一证（LB 终止 mTLS）、ES256 JWT | 终端建连 | LB 校验客户端证书并注入终端身份，Bootstrap 据此换取短期 JWT，Broker 本地验签 |
 | 全局标识 | UUIDv7 | 全部部署单元 | 本地生成，无需分配 `workerId` |
 | 运行环境 | Kubernetes | 全部部署单元 | 滚动发布先扩后缩，就绪探针与 `preStop` 排空 |
 | 监控 | Prometheus 指标 | 全部部署单元 | 只用低基数标签 |
@@ -235,7 +235,7 @@ flowchart LR
 | --- | --- | --- |
 | `aiot-broker` | 终止 TCP/TLS 与 MQTT，JWT 验签，连接内会话，上行优先级分流并首写 Kafka，下行投递，本地 MQTT 校时。复用 Netty 编解码器；不解析车载业务信号，不做设备之间的发布订阅。 | Kafka、Redis |
 | `aiot-platform` | 一个无状态制品，内含下表四个进程内模块。 | Kafka、PostgreSQL、Redis、对象存储 |
-| `aiot-bootstrap` | 无状态 HTTPS 接入调度：校验根身份，返回 MQTT 入口域名与短期 JWT。与 OpenAPI 隔离部署。 | PostgreSQL（只读，本地缓存兜底） |
+| `aiot-bootstrap` | 无状态 HTTPS 接入调度：只接受入口 LB 的请求，读取 LB 注入的已验证终端身份，核对设备档案后返回 MQTT 入口域名与短期 JWT。与 OpenAPI 隔离部署，证书校验在 LB 完成。 | PostgreSQL（只读，本地缓存兜底） |
 
 | `aiot-platform` 模块 | 唯一职责 |
 | --- | --- |
@@ -616,14 +616,14 @@ Apache Pekko Typed 只用在 Broker，不叠加 Cluster Sharding、Remoting 或 
 
 ### 7.4 HTTP 接入调度（Bootstrap Endpoint）与双层 JWT 鉴权
 
-终端接入采用**两阶段建连 + 双层鉴权**：终端先凭长期根身份请求固定的 HTTPS 接入调度接口（如 `POST /v1/bootstrap/endpoint`），取得 MQTT 入口域名与短期 JWT，再携带该 JWT 建立 MQTT over TLS 长连接。
+终端接入采用**两阶段建连 + 双层鉴权**：终端先凭长期根身份请求固定的 HTTPS 接入调度接口（mTLS 在入口负载均衡终止）（如 `POST /v1/bootstrap/endpoint`），取得 MQTT 入口域名与短期 JWT，再携带该 JWT 建立 MQTT over TLS 长连接。
 
 响应包含：主备顺序的 LB 域名列表（`host:port`）、短期 JWT（签入 `sub`=`endpointId`、`scope`、`productId`、`productRevision`、`aclVersion`、`jti`、带随机抖动的 `exp`）、缓存有效期 `ttlSeconds`、推荐 `keepAliveSeconds`，以及重连退避参数（`retryAfterMs`、`jitterMs`）。
 
 1. **客户端缓存优先，禁止闪断必查 HTTP**：终端本地持久化缓存 LB 列表、JWT 与 TTL；普通弱网闪断直接重连本地未过期的 LB，**仅在首次开机、缓存或 JWT 临近过期、连续建连失败 N 次、或收到 Broker 明确拒连信号时**重新请求调度接口，防止十万车辆同时断网打爆调度服务。
 2. **只下发 LB 域名，不下发单个 Broker 实例地址**：保留四层 LB 对单节点摘除和扩缩容的透明性，并确保下发域名被受信任 CA 证书的 SAN 覆盖。
 3. **无状态独立部署与缓存兜底**：调度接口与业务 OpenAPI 隔离部署，设备档案读本地缓存并异步刷新，不让数据库短暂抖动阻断全网终端建连。
-4. **根身份用证书**：强制 HTTPS 与 mTLS 一机一证（X.509）。Bootstrap 校验证书链，把证书映射到 `endpointId`，并核对设备未被禁用、证书未被吊销。首版不实现一机一密。
+4. **根身份用证书，但证书在 LB 终止**：强制 HTTPS 与 mTLS 一机一证（X.509），由入口负载均衡校验客户端证书链与吊销状态，剥离终端自带的身份头，再注入可信的 `X-Endpoint-Id`（取自证书 CN/SAN）与 `X-Client-Cert-Serial`。Bootstrap 只部署在 LB 之后的私有网络，只接受这两个头作为终端身份，并核对设备档案中的启用状态；Bootstrap 自身不解析证书、不保存证书表。首版不实现一机一密。
 5. **建连层本地验签**：JWT 放入 MQTT `CONNECT` 的 `Password` 字段（仍走 TLS），统一采用 ES256。仅 Bootstrap 持有私钥，Broker 在内存中按 Header `kid` 保留多版本公钥以平滑轮换，验签不访问任何存储。签发与验签均以云端时钟为准，不受车端上电时钟偏差影响。
 6. **防集中过期与即时吊销**：签发 `exp` 叠加随机抖动（如 `24h ± 2h`）；`CONNECT` 阶段严格拒收过期 JWT，存量合法长连接不按 `exp` 一刀切踢断。设备禁用或凭据吊销时，一方面通过 `ForceDisconnect` 秒级踢断在线连接，另一方面将 `endpointId`/`jti` 写入吊销名单（Redis，TTL 只覆盖 JWT 最大有效期，同步到各 Broker 本地内存），确保被吊销终端无法用旧 JWT 重连。
 7. **调度规则首版只有一条**：全部终端指向同一个入口池。以后要按车型或批次分池，只改 Bootstrap 的映射规则并让目标终端重新换票，终端与 Broker 之间的协议不变。
@@ -769,7 +769,7 @@ PUBLISH/s      M = B × m
 | 通用设备运维能力 | 影子、配置、批量任务、OTA、文件、校时 | 七项 P0；远程配置、OTA、文件传输共用「通知 + 回执」状态机 |
 | 连接归属与故障恢复 | 跨节点重连、旧连接迟到回调、Redis 切换丢写 | Redis 会话目录 + `connectionId` + `epoch` + 节点心跳；注销、投递、踢线都比较完整归属快照 |
 | 发布或故障不能雪崩 | 3 节点各 80% 水位时滚动发布会把剩余节点打挂 | N+1 静态容量基线、四个自保护阈值、发布前检查、先扩后缩、`preStop` 限速排空 |
-| 终端与应用的安全边界 | 设备身份、应用权限、内部 Topic 保护 | 一机一证（mTLS）换短期 ES256 JWT，Broker 本地验签 + 吊销名单；应用独立身份 + Kafka ACL，不暴露内部 Topic |
+| 终端与应用的安全边界 | 设备身份、应用权限、内部 Topic 保护 | 一机一证（mTLS，LB 终止）换短期 ES256 JWT，Broker 本地验签 + 吊销名单；应用独立身份 + Kafka ACL，不暴露内部 Topic |
 | 容量与成本要可解释 | HEX 文本使存储翻倍，副本与保留窗口影响磁盘 | 容量模型给出算例；Kafka 3 副本、`min.insync.replicas=2`、保留 24 小时；明确 HEX 的 2 倍存储是有意取舍 |
 | 多应用接入，但不想引入租户体系 | 契约与权限模型复杂度 | 首版单企业：`scope` 只表示环境，按应用授权，不做多租户 |
 
@@ -791,12 +791,12 @@ PUBLISH/s      M = B × m
 
 **部署形态**
 
-- 三个部署单元：`aiot-broker` 负责连接与上行首写，`aiot-platform` 负责解码、影子、请求、任务与 OpenAPI，`aiot-bootstrap` 负责 mTLS 换票。
+- 三个部署单元：`aiot-broker` 负责连接与上行首写，`aiot-platform` 负责解码、影子、请求、任务与 OpenAPI，`aiot-bootstrap` 负责 mTLS 终止后的换票。
 - 平台无状态，状态只存在于 Kafka、PostgreSQL 和 Redis/Valkey。
 
 **接入与上行**
 
-- 两阶段建连：终端先用 mTLS 请求调度接口，换取 LB 域名与短期 JWT，再建立 MQTT over TLS。
+- 两阶段建连：终端先用 mTLS 请求调度接口（LB 终止 mTLS 并注入身份头），换取 LB 域名与短期 JWT，再建立 MQTT over TLS。
 - Netty 终止 TLS 并负责 MQTT 编解码；每条连接一个 Pekko `SessionActor`，会话只活在连接内，`Session Present` 恒为 0，新连接抢占旧连接。
 - 上行在复制前做分级准入：连接级与节点级、条数与字节，按级别隔离提交队列与 Producer；QoS 0 另有单连接 token-bucket 速率限制。
 - Kafka `acks=all` 确认后，按 `rxSeq` 有序回 `PUBACK`；校时请求走 Broker 本地快路径，不写 Kafka。
@@ -834,7 +834,7 @@ PUBLISH/s      M = B × m
 | Redis/Valkey | 会话目录、节点心跳、吊销名单、RRPC 唤醒 | 低延迟协调；主从加自动故障切换，不使用 Cluster |
 | PostgreSQL | 控制面元数据、请求、派发、任务、连接记录 | 事务与条件更新；活跃记录不分区，历史按月归档 |
 | Protobuf / gRPC | 内部契约，平台到 Broker 的投递、核查与踢线 | 跨进程契约清晰，与终端 Protobuf 协议分开定义 |
-| X.509 + ES256 JWT | 终端建连 | 一机一证加短期令牌，Broker 本地验签 |
+| X.509（LB 终止 mTLS）+ ES256 JWT | 终端建连 | 一机一证加短期令牌，Broker 本地验签 |
 | 对象存储 | 固件、日志等大文件 | MQTT 只做协商，文件走 HTTPS |
 
 ### 12.5 关键取舍案例
