@@ -214,7 +214,7 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
             claims.productRevision(),
             formatRemoteAddress(ch.remoteAddress()),
             keepAlive,
-            registration.previousConnectionId()
+            registration.hadPreviousOwner()
         );
         this.state = State.CONNECTED;
         this.flow = new ChannelFlow(ctx, services.budget(), () -> closeWith(ctx, DisconnectReason.PERSIST_FAILED));

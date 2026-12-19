@@ -78,27 +78,15 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
     }
 
     /**
-     * 归属判定优先使用目录返回的接管关系：若 incoming 的 previousConnectionId 指向 current，
-     * 说明 incoming 已经从目录接管了 current，即使 epoch 因 Redis 回滚更低也以它为准。
-     * 两者都没有接管关系时，才退回 epoch 与本地注册序号。
+     * 目录键丢失时新注册没有旧归属，此时它就是目录当前唯一归属，即使 epoch 因回滚更小也接管本地旧会话；
+     * 其余情况按 epoch 与发起注册时的本地序号决定。
      */
     private static boolean takesOver(SessionContext incoming, SessionContext current) {
-        if (!incoming.previousConnectionId().isEmpty()
-            && incoming.previousConnectionId().equals(current.connectionId().toString())) {
+        if (!incoming.directoryHadPreviousOwner()) {
             return true;
-        }
-        if (!current.previousConnectionId().isEmpty()
-            && current.previousConnectionId().equals(incoming.connectionId().toString())) {
-            return false;
         }
         return incoming.epoch() > current.epoch()
             || (incoming.epoch() == current.epoch() && incoming.registrationOrder() > current.registrationOrder());
-    }
-
-    /** 只读查询，供 gRPC 派发线程使用；sessions 是并发 Map，读到的上下文不会是半成品。 */
-    public Optional<SessionContext> lookup(SessionKey key) {
-        ActiveSession active = sessions.get(key);
-        return active == null ? Optional.empty() : Optional.of(active.session());
     }
 
     private Behavior<Command> onSessionStopped(SessionStopped msg) {

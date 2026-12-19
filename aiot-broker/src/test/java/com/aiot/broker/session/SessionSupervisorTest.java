@@ -137,16 +137,15 @@ class SessionSupervisorTest {
     }
 
     @Test
-    void directoryOwnershipOverridesEpochWhenDecidingTakeover() throws Exception {
+    void keyLossWithLowerEpochStillTakesOverTheStaleLocalSession() throws Exception {
         RecordingSink older = new RecordingSink();
         RecordingSink newer = new RecordingSink();
-        var current = SessionTestKit.context("tbox-01", 9L);
+        var current = SessionTestKit.context("tbox-01", 9000L);
         supervisor.tell(new SessionSupervisor.OpenSession(current, older));
-        // 新连接已从目录接管 current：epoch 因回滚更低，但 previousConnectionId 指向 current
-        var takeover = new SessionContext(current.sessionKey(), 1L, java.util.UUID.randomUUID(),
-            current.registrationOrder() + 1, "tbox-m1", "tbox-m1-r3", "10.0.0.8:50123", 60,
-            current.connectionId().toString());
 
+        // 目录键丢失：新注册没有 previous owner，epoch 因回滚更小，但它是目录当前唯一归属
+        var takeover = new SessionContext(current.sessionKey(), 1000L, java.util.UUID.randomUUID(),
+            current.registrationOrder() + 1, "tbox-m1", "tbox-m1-r3", "10.0.0.8:50123", 60, false);
         supervisor.tell(new SessionSupervisor.OpenSession(takeover, newer));
 
         assertEquals(DisconnectReason.SUPERSEDED, older.closes.poll(3, TimeUnit.SECONDS));

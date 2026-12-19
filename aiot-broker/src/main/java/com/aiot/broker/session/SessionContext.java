@@ -14,7 +14,7 @@ public record SessionContext(
     String productRevision,
     String remoteAddress,
     int keepAliveSeconds,
-    String previousConnectionId
+    boolean directoryHadPreviousOwner
 ) {
     public SessionContext(
         SessionKey sessionKey,
@@ -26,7 +26,7 @@ public record SessionContext(
         String remoteAddress,
         int keepAliveSeconds
     ) {
-        this(sessionKey, epoch, connectionId, registrationOrder, productId, productRevision, remoteAddress, keepAliveSeconds, "");
+        this(sessionKey, epoch, connectionId, registrationOrder, productId, productRevision, remoteAddress, keepAliveSeconds, true);
     }
 
     public String endpointId() {
