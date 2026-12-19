@@ -35,6 +35,7 @@
         <nimbus-jose-jwt.version>10.11.1</nimbus-jose-jwt.version>
         <protobuf.version>4.37.0</protobuf.version>
         <protobuf-maven-plugin.version>5.1.13</protobuf-maven-plugin.version>
+        <grpc.version>1.73.0</grpc.version>
     </properties>
 
     <dependencyManagement>
@@ -67,6 +68,13 @@
                 <groupId>com.nimbusds</groupId>
                 <artifactId>nimbus-jose-jwt</artifactId>
                 <version>${nimbus-jose-jwt.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.grpc</groupId>
+                <artifactId>grpc-bom</artifactId>
+                <version>${grpc.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
             </dependency>
         </dependencies>
     </dependencyManagement>

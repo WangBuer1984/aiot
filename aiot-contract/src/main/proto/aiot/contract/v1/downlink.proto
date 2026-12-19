@@ -1,0 +1,65 @@
+// aiot-contract/src/main/proto/aiot/contract/v1/downlink.proto
+syntax = "proto3";
+
+package aiot.contract.v1;
+
+option java_package = "com.aiot.contract.v1";
+option java_multiple_files = true;
+
+// 平台到 Broker 的下行控制面。字段号一经发布不得复用。
+message Owner {
+  string node_id = 1;
+  string boot_id = 2;
+  bytes connection_id = 3;  // UUIDv7，16 字节
+  int64 epoch = 4;
+}
+
+message DeliverDownlinkRequest {
+  string delivery_id = 1;
+  string message_id = 2;
+  string scope = 3;
+  string endpoint_id = 4;
+  Owner owner = 5;
+  int32 qos = 6;
+  string topic = 7;
+  bytes payload = 8;
+  int64 deadline_epoch_ms = 9;
+}
+
+enum DeliverStatus {
+  DELIVER_STATUS_UNSPECIFIED = 0;
+  ACCEPTED = 1;
+  NOT_SENT = 2;
+  UNKNOWN = 3;
+}
+
+message DeliverDownlinkResponse {
+  DeliverStatus status = 1;
+  string reason = 2;
+}
+
+message QueryDeliveryRequest {
+  string delivery_id = 1;
+}
+
+message QueryDeliveryResponse {
+  DeliverStatus status = 1;
+  string reason = 2;
+}
+
+message ForceDisconnectRequest {
+  string scope = 1;
+  string endpoint_id = 2;
+  Owner owner = 3;
+  string reason = 4;
+}
+
+message ForceDisconnectResponse {
+  bool disconnected = 1;
+}
+
+service BrokerDownlink {
+  rpc DeliverDownlink(DeliverDownlinkRequest) returns (DeliverDownlinkResponse);
+  rpc QueryDelivery(QueryDeliveryRequest) returns (QueryDeliveryResponse);
+  rpc ForceDisconnect(ForceDisconnectRequest) returns (ForceDisconnectResponse);
+}
