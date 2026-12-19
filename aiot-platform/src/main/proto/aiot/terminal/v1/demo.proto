@@ -1,0 +1,45 @@
+// aiot-platform/src/main/proto/aiot/terminal/v1/demo.proto
+syntax = "proto3";
+
+package aiot.terminal.v1;
+
+option java_package = "com.aiot.terminal.v1";
+option java_multiple_files = false;
+option java_outer_classname = "Demo";
+
+message Header {
+  uint32 protocol_version = 1;
+  bytes message_id = 2;
+  int64 device_time_ms = 3;
+}
+
+message Signal {
+  string name = 1;
+  double value = 2;
+  bool valid = 3;
+}
+
+message Telemetry {
+  Header header = 1;
+  repeated Signal signals = 2;
+}
+
+message Event {
+  Header header = 1;
+  string type = 2;
+  bytes payload = 3;
+}
+
+message Command {
+  Header header = 1;
+  string action = 2;
+  bytes params = 3;
+  int64 expires_at_ms = 4;
+}
+
+message Reply {
+  Header header = 1;
+  bytes reply_to = 2;
+  bool success = 3;
+  string message = 4;
+}
