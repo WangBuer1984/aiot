@@ -41,6 +41,13 @@ public class TrustedEndpointFilter extends OncePerRequestFilter {
     protected void doFilterInternal(
         HttpServletRequest request, HttpServletResponse response, FilterChain chain
     ) throws ServletException, IOException {
+        if (request.getHeaders(ENDPOINT_HEADER).hasMoreElements()
+            && java.util.Collections.list(request.getHeaders(ENDPOINT_HEADER)).size() != 1) {
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            response.setContentType("application/json");
+            response.getWriter().write("{\"reason\":\"INVALID_ENDPOINT_IDENTITY\"}");
+            return;
+        }
         Optional<EndpointIdentity> identity = identityFrom(
             request.getHeader(ENDPOINT_HEADER), request.getHeader(SERIAL_HEADER));
         if (identity.isEmpty()) {

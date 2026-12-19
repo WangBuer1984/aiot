@@ -26,7 +26,10 @@ class BootstrapServiceTest {
         DeviceRepository devices = mock(DeviceRepository.class);
         when(devices.find("tbox-017")).thenReturn(Optional.of(
             new DeviceRecord("tbox-017", "p1", "r1", "prod", false)));
-        BootstrapService service = new BootstrapService(devices, mock(BootstrapTokenService.class), properties);
+        BootstrapTokenService tokens = mock(BootstrapTokenService.class);
+        when(tokens.issue(any(), any())).thenReturn(new BootstrapTokenService.IssuedToken(
+            "jwt", Instant.parse("2026-12-19T01:00:00Z")));
+        BootstrapService service = new BootstrapService(devices, tokens, properties);
 
         BootstrapException error = assertThrows(BootstrapException.class,
             () -> service.issue(new EndpointIdentity("tbox-017", "AA"), Instant.parse("2026-12-19T00:00:00Z")));
@@ -39,7 +42,10 @@ class BootstrapServiceTest {
         when(devices.find("tbox-017"))
             .thenReturn(Optional.of(new DeviceRecord("tbox-017", "p1", "r1", "prod", true)))
             .thenThrow(new RuntimeException("db down"));
-        BootstrapService service = new BootstrapService(devices, mock(BootstrapTokenService.class), properties);
+        BootstrapTokenService tokens = mock(BootstrapTokenService.class);
+        when(tokens.issue(any(), any())).thenReturn(new BootstrapTokenService.IssuedToken(
+            "jwt", Instant.parse("2026-12-19T01:00:00Z")));
+        BootstrapService service = new BootstrapService(devices, tokens, properties);
         EndpointIdentity identity = new EndpointIdentity("tbox-017", "AA");
         Instant now = Instant.parse("2026-12-19T00:00:00Z");
 

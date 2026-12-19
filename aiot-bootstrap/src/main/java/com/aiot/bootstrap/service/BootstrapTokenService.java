@@ -38,7 +38,9 @@ public class BootstrapTokenService {
         this.publisher = publisher;
     }
 
-    public String issue(DeviceRecord device, Instant now) {
+    public record IssuedToken(String jwt, Instant expiresAt) {}
+
+    public IssuedToken issue(DeviceRecord device, Instant now) {
         long jitterSeconds = jitter.isZero() ? 0
             : ThreadLocalRandom.current().nextLong(-jitter.toSeconds(), jitter.toSeconds() + 1);
         Instant expiresAt = now.plus(ttl).plusSeconds(jitterSeconds);
@@ -50,6 +52,6 @@ public class BootstrapTokenService {
             log.warn("JWT public key publish failed: {}", error.toString());
             return null;
         });
-        return token;
+        return new IssuedToken(token, expiresAt);
     }
 }

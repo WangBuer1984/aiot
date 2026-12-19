@@ -42,6 +42,21 @@ public class BootstrapWiringConfig {
     }
 
     @Bean
+    public org.springframework.boot.ApplicationRunner publishSigningKeyOnStartup(
+        BootstrapProperties properties, JwtKeyPublisher publisher
+    ) {
+        return args -> {
+            if (properties.jwtPrivateKey() == null || properties.jwtPrivateKey().isBlank()) {
+                return; // 测试或未配置密钥的环境；生产必须显式配置
+            }
+            // 启动即校验密钥格式，避免首次换票才暴露 500
+            com.aiot.common.auth.EcKeys.privateKeyFromBase64(properties.jwtPrivateKey());
+            var publicKey = com.aiot.common.auth.EcKeys.publicKeyFromBase64(properties.jwtPublicKey());
+            publisher.publish(properties.jwtKid(), publicKey);
+        };
+    }
+
+    @Bean
     public BootstrapService bootstrapService(
         DeviceRepository devices,
         org.springframework.beans.factory.ObjectProvider<BootstrapTokenService> tokens,

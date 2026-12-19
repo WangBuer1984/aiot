@@ -18,36 +18,33 @@ public final class JwtKeyPublisher {
     private static final Logger log = LoggerFactory.getLogger(JwtKeyPublisher.class);
 
     private final RedisClient client;
-    private StatefulRedisConnection<String, String> connection;
+    private CompletableFuture<StatefulRedisConnection<String, String>> connection;
 
     public JwtKeyPublisher(RedisClient client) {
         this.client = client;
     }
 
+    /** 连接与写入全部异步：Redis 不可用时换票不被阻塞，只丢一次公钥发布。 */
     public CompletionStage<Boolean> publish(String kid, ECPublicKey key) {
-        try {
-            return connection().async().hset(KEYS, kid, EcKeys.toBase64(key))
-                .thenApply(updated -> true)
-                .exceptionally(error -> {
-                    log.warn("Could not publish JWT public key {}: {}", kid, error.toString());
-                    return false;
-                });
-        } catch (RuntimeException error) {
-            log.warn("Could not publish JWT public key {}: {}", kid, error.toString());
-            return CompletableFuture.completedFuture(false);
-        }
+        return connection()
+            .thenCompose(conn -> conn.async().hset(KEYS, kid, EcKeys.toBase64(key)))
+            .thenApply(updated -> true)
+            .exceptionally(error -> {
+                log.warn("Could not publish JWT public key {}: {}", kid, error.toString());
+                return false;
+            });
     }
 
-    private synchronized StatefulRedisConnection<String, String> connection() {
+    private synchronized CompletableFuture<StatefulRedisConnection<String, String>> connection() {
         if (connection == null) {
-            connection = client.connect();
+            connection = CompletableFuture.supplyAsync(client::connect);
         }
         return connection;
     }
 
     public synchronized void close() {
         if (connection != null) {
-            connection.close();
+            connection.thenAccept(StatefulRedisConnection::close);
             connection = null;
         }
     }

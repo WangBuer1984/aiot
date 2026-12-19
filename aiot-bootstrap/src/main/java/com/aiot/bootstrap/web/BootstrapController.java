@@ -6,7 +6,6 @@ import com.aiot.bootstrap.service.BootstrapService;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -23,20 +22,21 @@ public class BootstrapController {
     }
 
     @PostMapping("/v1/bootstrap/endpoint")
-    public BootstrapResponse endpoint(HttpServletRequest request) {
+    public ResponseEntity<?> endpoint(HttpServletRequest request) {
         EndpointIdentity identity = (EndpointIdentity) request.getAttribute(TrustedEndpointFilter.ATTRIBUTE);
         if (identity == null) {
-            throw new BootstrapException(BootstrapException.Reason.INVALID_ENDPOINT_IDENTITY);
+            return error(BootstrapException.Reason.INVALID_ENDPOINT_IDENTITY);
         }
-        return service.issue(identity, Instant.now());
+        try {
+            return ResponseEntity.ok(service.issue(identity, Instant.now()));
+        } catch (BootstrapException error) {
+            return error(error.reason());
+        }
     }
 
-    @ExceptionHandler(BootstrapException.class)
-    public ResponseEntity<Map<String, String>> handle(BootstrapException error) {
-        HttpStatus status = switch (error.reason()) {
-            case DATABASE_UNAVAILABLE -> HttpStatus.SERVICE_UNAVAILABLE;
-            default -> HttpStatus.FORBIDDEN;
-        };
-        return ResponseEntity.status(status).body(Map.of("reason", error.reason().name()));
+    private ResponseEntity<Map<String, String>> error(BootstrapException.Reason reason) {
+        HttpStatus status = reason == BootstrapException.Reason.DATABASE_UNAVAILABLE
+            ? HttpStatus.SERVICE_UNAVAILABLE : HttpStatus.FORBIDDEN;
+        return ResponseEntity.status(status).body(Map.of("reason", reason.name()));
     }
 }

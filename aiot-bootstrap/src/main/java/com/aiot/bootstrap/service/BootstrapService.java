@@ -44,13 +44,18 @@ public final class BootstrapService {
         if (!device.enabled()) {
             throw new BootstrapException(BootstrapException.Reason.DEVICE_DISABLED);
         }
-        String jwt = tokens.get().issue(device, now);
+        BootstrapTokenService.IssuedToken issued = tokens.get().issue(device, now);
+        long ttlSeconds = Math.max(0L, java.time.Duration.between(now, issued.expiresAt()).toSeconds());
         return new BootstrapResponse(
-            properties.entryHosts(), jwt, properties.jwtTtl().toSeconds(),
+            properties.entryHosts(), issued.jwt(), ttlSeconds,
             properties.keepAliveSeconds(), properties.retryAfterMs(), properties.jitterMs());
     }
 
     private DeviceRecord findDevice(String endpointId, Instant now) {
+        CachedDevice cached = cache.get(endpointId);
+        if (cached != null && cached.expiresAt().isAfter(now)) {
+            return cached.device();
+        }
         try {
             DeviceRecord device = devices.find(endpointId)
                 .orElseThrow(() -> new BootstrapException(BootstrapException.Reason.DEVICE_NOT_FOUND));
@@ -58,11 +63,11 @@ public final class BootstrapService {
             return device;
         } catch (BootstrapException e) {
             throw e;
-        } catch (RuntimeException databaseError) {
-            CachedDevice cached = cache.get(endpointId);
-            if (cached != null && cached.expiresAt().isAfter(now)) {
+        } catch (org.springframework.dao.DataAccessException databaseError) {
+            CachedDevice stale = cache.get(endpointId);
+            if (stale != null && stale.expiresAt().isAfter(now)) {
                 log.warn("Device lookup failed, using cached record for {}: {}", endpointId, databaseError.toString());
-                return cached.device();
+                return stale.device();
             }
             throw new BootstrapException(BootstrapException.Reason.DATABASE_UNAVAILABLE);
         }

@@ -34,6 +34,31 @@ class BootstrapControllerTest {
     }
 
     @Test
+    void mapsDisabledDeviceToForbiddenAndDatabaseFailureToUnavailable() throws Exception {
+        org.mockito.Mockito.doThrow(new com.aiot.bootstrap.service.BootstrapException(
+                com.aiot.bootstrap.service.BootstrapException.Reason.DEVICE_DISABLED))
+            .when(service).issue(any(), any());
+        mvc.perform(post("/v1/bootstrap/endpoint").header("X-Endpoint-Id", "tbox-017"))
+            .andExpect(status().isForbidden())
+            .andExpect(jsonPath("$.reason").value("DEVICE_DISABLED"));
+
+        org.mockito.Mockito.doThrow(new com.aiot.bootstrap.service.BootstrapException(
+                com.aiot.bootstrap.service.BootstrapException.Reason.DATABASE_UNAVAILABLE))
+            .when(service).issue(any(), any());
+        mvc.perform(post("/v1/bootstrap/endpoint").header("X-Endpoint-Id", "tbox-017"))
+            .andExpect(status().isServiceUnavailable())
+            .andExpect(jsonPath("$.reason").value("DATABASE_UNAVAILABLE"));
+    }
+
+    @Test
+    void rejectsDuplicateIdentityHeaders() throws Exception {
+        mvc.perform(post("/v1/bootstrap/endpoint")
+                .header("X-Endpoint-Id", "tbox-017")
+                .header("X-Endpoint-Id", "tbox-018"))
+            .andExpect(status().isForbidden());
+    }
+
+    @Test
     void rejectsMissingIdentityHeader() throws Exception {
         mvc.perform(post("/v1/bootstrap/endpoint"))
             .andExpect(status().isForbidden())
