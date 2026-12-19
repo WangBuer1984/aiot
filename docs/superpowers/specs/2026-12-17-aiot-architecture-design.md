@@ -628,6 +628,13 @@ Apache Pekko Typed 只用在 Broker，不叠加 Cluster Sharding、Remoting 或 
 6. **防集中过期与即时吊销**：签发 `exp` 叠加随机抖动（如 `24h ± 2h`）；`CONNECT` 阶段严格拒收过期 JWT，存量合法长连接不按 `exp` 一刀切踢断。设备禁用或凭据吊销时，一方面通过 `ForceDisconnect` 秒级踢断在线连接，另一方面将 `endpointId`/`jti` 写入吊销名单（Redis，TTL 只覆盖 JWT 最大有效期，同步到各 Broker 本地内存），确保被吊销终端无法用旧 JWT 重连。
 7. **调度规则首版只有一条**：全部终端指向同一个入口池。以后要按车型或批次分池，只改 Bootstrap 的映射规则并让目标终端重新换票，终端与 Broker 之间的协议不变。
 
+**LB 终止 mTLS 的安全约束**（已确认，作为部署前提）：
+
+- 入口 LB 必须校验客户端证书链与吊销状态，不能只终止 TLS 而不校验证书。
+- LB 必须剥离终端自带的 `X-Endpoint-Id` 与 `X-Client-Cert-Serial`，再注入校验后的可信值；Bootstrap 只信任注入值，不解析证书。
+- Bootstrap 只能从 LB 访问，不得暴露公网；网络策略应拒绝其他来源。
+- 证书的签发、轮换与吊销由 LB/证书体系负责，平台不保存证书表；设备档案只保留 `endpointId`、产品、修订、环境与启用状态。
+
 ## 8. 应用契约、七项 P0 与运维观测
 
 以下接口是平台建议契约，非终端协议或已发布 API。`POST /v1/messages` 持久受理后返回 `202` 与 `messageId`，`GET /v1/messages/{messageId}` 返回请求 QoS、逐次派发状态、派发次数、截止时间与最终结果。
