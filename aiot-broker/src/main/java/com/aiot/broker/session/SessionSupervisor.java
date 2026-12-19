@@ -10,8 +10,9 @@ import org.apache.pekko.actor.typed.javadsl.ActorContext;
 import org.apache.pekko.actor.typed.javadsl.Behaviors;
 import org.apache.pekko.actor.typed.javadsl.Receive;
 
-import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** 仅负责生命周期。PUBLISH 由连接直接投递给自己的匿名子 Actor。 */
 public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.Command> {
@@ -26,7 +27,7 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
                                  SessionActor.OutboundFrameSink sink) {}
 
     private final SessionServices services;
-    private final Map<SessionKey, ActiveSession> sessions = new HashMap<>();
+    private final Map<SessionKey, ActiveSession> sessions = new ConcurrentHashMap<>();
 
     public static Behavior<Command> create(SessionServices services) {
         return Behaviors.setup(ctx -> new SessionSupervisor(ctx, services));
@@ -92,6 +93,12 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
         }
         return incoming.epoch() > current.epoch()
             || (incoming.epoch() == current.epoch() && incoming.registrationOrder() > current.registrationOrder());
+    }
+
+    /** 只读查询，供 gRPC 派发线程使用；sessions 是并发 Map，读到的上下文不会是半成品。 */
+    public Optional<SessionContext> lookup(SessionKey key) {
+        ActiveSession active = sessions.get(key);
+        return active == null ? Optional.empty() : Optional.of(active.session());
     }
 
     private Behavior<Command> onSessionStopped(SessionStopped msg) {
