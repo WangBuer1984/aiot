@@ -75,6 +75,7 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
     private TopicAcl acl;
     private UUID connectionId;
     private long registrationOrder;
+    private boolean countedConnection;
     private long queuedBytesBehindConnect;
     private DisconnectReason closeReason = DisconnectReason.CONNECTION_LOST;
     private ChannelFlow flow;
@@ -135,6 +136,13 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
     }
 
     private void handleConnect(ChannelHandlerContext ctx, MqttConnectMessage msg) {
+        if (!services.selfProtection().tryConnect()) {
+            log.warn("CONNECT rejected by self-protection: connections={}, connectsInWindow={}",
+                services.selfProtection().connections(), services.selfProtection().connectsInWindow());
+            reject(ctx, MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE);
+            return;
+        }
+        countedConnection = true;
         int protocolLevel = msg.variableHeader().version();
         if (protocolLevel != MqttVersion.MQTT_3_1_1.protocolLevel()) {
             reject(ctx, protocolLevel == MqttVersion.MQTT_5.protocolLevel()
@@ -390,6 +398,10 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) {
+        if (countedConnection) {
+            services.selfProtection().onDisconnect();
+            countedConnection = false;
+        }
         releaseQueued();
         if (flow != null) {
             flow.close();

@@ -28,5 +28,9 @@ public record BrokerProperties(
     @DefaultValue("15s") Duration heartbeatTtl,
     @DefaultValue("2s") Duration syncInterval,
     @DefaultValue("9090") int grpcPort,
-    @DefaultValue("") String advertisedGrpcAddress
+    @DefaultValue("") String advertisedGrpcAddress,
+    @DefaultValue("50000") int maxConnections,
+    @DefaultValue("1000") int maxConnectRatePerSecond,
+    @DefaultValue("1073741824") long maxOffHeapBytes,
+    @DefaultValue("200") int drainRatePerSecond
 ) {}

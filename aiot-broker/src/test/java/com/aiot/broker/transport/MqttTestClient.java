@@ -101,6 +101,10 @@ public final class MqttTestClient implements AutoCloseable {
         }
         channel.flush();
     }
+    /** 直接写原始字节，用于发送不完整的 CONNECT 等协议场景。 */
+    public void sendRaw(byte[] bytes) {
+        channel.writeAndFlush(Unpooled.wrappedBuffer(bytes));
+    }
 
     public <T> T expect(Class<T> type) throws InterruptedException {
         Object next = received.poll(5, TimeUnit.SECONDS);
@@ -115,7 +119,11 @@ public final class MqttTestClient implements AutoCloseable {
     }
 
     public boolean awaitClosedByServer() throws InterruptedException {
-        return channel.closeFuture().await(5, TimeUnit.SECONDS);
+        return awaitClosedByServer(5, TimeUnit.SECONDS);
+    }
+
+    public boolean awaitClosedByServer(long timeout, TimeUnit unit) throws InterruptedException {
+        return channel.closeFuture().await(timeout, unit);
     }
 
     @Override

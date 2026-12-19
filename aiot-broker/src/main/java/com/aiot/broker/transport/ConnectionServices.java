@@ -3,6 +3,7 @@ package com.aiot.broker.transport;
 
 import com.aiot.broker.cluster.NodeIdentity;
 import com.aiot.broker.cluster.RevocationCheck;
+import com.aiot.broker.cluster.SelfProtection;
 import com.aiot.broker.grpc.NodeClient;
 import com.aiot.broker.config.BrokerNettyConfig;
 import com.aiot.broker.directory.SessionDirectory;
@@ -22,5 +23,6 @@ public record ConnectionServices(
     Clock clock,
     IngressBudget budget,
     NodeIdentity node,
-    NodeClient nodeClient
+    NodeClient nodeClient,
+    SelfProtection selfProtection
 ) {}

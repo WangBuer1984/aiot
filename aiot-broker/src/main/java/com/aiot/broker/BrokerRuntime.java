@@ -4,6 +4,7 @@ package com.aiot.broker;
 import com.aiot.broker.cluster.JwtKeyRefresher;
 import com.aiot.broker.cluster.NodeIdentity;
 import com.aiot.broker.cluster.NodeRegistry;
+import com.aiot.broker.cluster.SelfProtection;
 import com.aiot.broker.grpc.GrpcNodeClient;
 import com.aiot.broker.cluster.RevocationCache;
 import com.aiot.broker.config.BrokerNettyConfig;
@@ -126,10 +127,17 @@ public class BrokerRuntime implements SmartLifecycle {
 
         BrokerNettyConfig nettyConfig = BrokerNettyConfig.defaults(properties.mqttHost(), properties.mqttPort())
             .withLimits(properties.maxMqttFrameBytes(), properties.minKeepAliveSeconds(), properties.maxKeepAliveSeconds());
+        SelfProtection selfProtection = new SelfProtection(
+            Clock.systemUTC(),
+            properties.maxConnections(),
+            properties.maxConnectRatePerSecond(),
+            properties.maxOffHeapBytes(),
+            properties.kafkaMaxInFlight()
+        );
         server = new MqttBrokerServer(
             new ConnectionServices(nettyConfig, verifier, revocations, directory, actorSystem, Clock.systemUTC(),
                 IngressBudget.defaults(properties.maxInFlightPerSession(), properties.qos0Rate(), properties.qos0Burst()),
-                node, nodeClient),
+                node, nodeClient, selfProtection),
             sslContext
         );
         mqttPort = server.start();
@@ -144,6 +152,11 @@ public class BrokerRuntime implements SmartLifecycle {
         }));
         schedule("JWT key sync", properties.syncInterval().toMillis(), keyRefresher::refresh);
         schedule("revocation sync", properties.syncInterval().toMillis(), revocations::refresh);
+        schedule("self-protection", properties.syncInterval().toMillis(), () -> {
+            selfProtection.recordKafkaInFlight(publisher == null ? 0 : publisher.inFlight());
+            selfProtection.recordOffHeapBytes(io.netty.util.internal.PlatformDependent.usedDirectMemory());
+            return java.util.concurrent.CompletableFuture.completedFuture(null);
+        });
         schedule("directory cleanup", 500, () -> {
             directory.reconcile();
             return java.util.concurrent.CompletableFuture.completedFuture(null);

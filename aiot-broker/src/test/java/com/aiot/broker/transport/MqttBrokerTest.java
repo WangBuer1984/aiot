@@ -95,7 +95,8 @@ class MqttBrokerTest {
             Clock.systemUTC(),
             IngressBudget.defaults(16),
             SessionTestKit.NODE,
-            SessionTestKit.NOOP_NODE_CLIENT
+            SessionTestKit.NOOP_NODE_CLIENT,
+            SessionTestKit.NOOP_SELF_PROTECTION
         );
         server = new MqttBrokerServer(services, null);
         port = server.start();
@@ -155,6 +156,14 @@ class MqttBrokerTest {
             }
         }
         assertTrue(directory.registered.isEmpty());
+    }
+
+    @Test
+    void byteDripWithoutConnectIsClosedByTheAbsoluteDeadline() throws Exception {
+        try (MqttTestClient client = new MqttTestClient(port)) {
+            client.sendRaw(new byte[]{0x10}); // CONNECT 固定头，永远不补齐
+            assertTrue(client.awaitClosedByServer(12, TimeUnit.SECONDS));
+        }
     }
 
     @Test

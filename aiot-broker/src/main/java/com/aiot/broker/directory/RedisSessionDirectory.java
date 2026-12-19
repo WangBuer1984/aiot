@@ -79,9 +79,13 @@ public final class RedisSessionDirectory implements SessionDirectory {
             registration = redis.<List<Object>>eval(
                 REGISTER, ScriptOutputType.MULTI, new String[]{RedisKeys.session(key), nodeSessionsKey},
                 self.nodeId(), self.bootId(), key.canonicalKey(), attempt.connectionId()
-            ).thenApply(reply -> new Registration((Long) reply.get(0), (String) reply.get(1),
-                (String) reply.get(2), (String) reply.get(3),
-                reply.get(4) == null ? 0L : Long.parseLong((String) reply.get(4))));
+            ).thenApply(reply -> {
+                String rawPreviousEpoch = (String) reply.get(4);
+                long previousEpoch = rawPreviousEpoch == null || rawPreviousEpoch.isBlank()
+                    ? 0L : Long.parseLong(rawPreviousEpoch);
+                return new Registration((Long) reply.get(0), (String) reply.get(1),
+                    (String) reply.get(2), (String) reply.get(3), previousEpoch);
+            });
         } catch (RuntimeException failure) {
             registration = CompletableFuture.failedFuture(failure);
         }

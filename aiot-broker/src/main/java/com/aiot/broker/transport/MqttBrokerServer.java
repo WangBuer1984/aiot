@@ -84,6 +84,7 @@ public final class MqttBrokerServer implements AutoCloseable {
                     );
                     ch.pipeline().addLast("mqttDecoder", new MqttDecoder(config.maxMqttFrameBytes()));
                     ch.pipeline().addLast("mqttEncoder", MqttEncoder.INSTANCE);
+                    ch.pipeline().addLast("connectDeadline", new HandshakeDeadlineHandler(config.handshakeTimeoutSeconds()));
                     ch.pipeline().addLast("mqttHandler", new MqttConnectionHandler(services));
                 }
             });

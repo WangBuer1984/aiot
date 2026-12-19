@@ -4,6 +4,7 @@ package com.aiot.broker.session;
 import com.aiot.broker.cluster.NodeIdentity;
 import com.aiot.broker.directory.SessionDirectory;
 import com.aiot.broker.ingress.DeliveryResultPublisher;
+import com.aiot.broker.cluster.SelfProtection;
 import com.aiot.broker.grpc.NodeClient;
 import com.aiot.broker.ingress.IngressPublisher;
 import com.aiot.broker.ingress.SessionEventPublisher;
@@ -30,6 +31,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class SessionTestKit {
 
     public static final NodeIdentity NODE = new NodeIdentity("broker-test", "boot-1");
+    public static final SelfProtection NOOP_SELF_PROTECTION =
+        new SelfProtection(java.time.Clock.systemUTC(), Integer.MAX_VALUE, Integer.MAX_VALUE, Long.MAX_VALUE, Integer.MAX_VALUE);
     public static final NodeClient NOOP_NODE_CLIENT =
         (nodeId, scope, endpointId, owner, reason) -> CompletableFuture.completedFuture(false);
     private static final AtomicLong ORDER = new AtomicLong();
