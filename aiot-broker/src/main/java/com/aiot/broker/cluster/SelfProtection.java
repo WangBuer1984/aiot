@@ -77,4 +77,8 @@ public final class SelfProtection {
     public int connectsInWindow() {
         return connectsInWindow;
     }
+
+    public int kafkaInFlight() {
+        return kafkaInFlight;
+    }
 }

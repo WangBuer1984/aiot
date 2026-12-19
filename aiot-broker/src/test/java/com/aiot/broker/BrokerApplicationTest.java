@@ -202,7 +202,7 @@ class BrokerApplicationTest {
             nodeId, "127.0.0.1", 0, tlsEnabled, "", "",
             "redis://" + VALKEY.getHost() + ":" + VALKEY.getMappedPort(6379), Duration.ofSeconds(2),
             KAFKA.getBootstrapServers(), 1000, 131072, 30, 300, 64, 200, 200,
-            Duration.ofSeconds(5), Duration.ofSeconds(15), Duration.ofSeconds(2), 9090, "", 50000, 1000, 1073741824L, 200, 512, Duration.ofMillis(250)
+            Duration.ofSeconds(5), Duration.ofSeconds(15), Duration.ofSeconds(2), 0, "", 50000, 1000, 1073741824L, 200, 512, Duration.ofMillis(250)
         );
     }
 

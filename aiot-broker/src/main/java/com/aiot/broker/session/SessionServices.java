@@ -15,8 +15,19 @@ public record SessionServices(
     DeliveryResultPublisher results,
     SessionDirectory directory,
     NodeIdentity node,
-    int maxInFlightPerSession
+    int maxInFlightPerSession,
+    SessionRegistry registry
 ) {
+    public SessionServices(
+        IngressPublisher ingress,
+        SessionEventPublisher events,
+        DeliveryResultPublisher results,
+        SessionDirectory directory,
+        NodeIdentity node,
+        int maxInFlightPerSession
+    ) {
+        this(ingress, events, results, directory, node, maxInFlightPerSession, new SessionRegistry());
+    }
     private static final Logger log = LoggerFactory.getLogger(SessionServices.class);
 
     void unregister(SessionContext session) {

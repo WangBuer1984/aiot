@@ -415,6 +415,8 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
     public void channelInactive(ChannelHandlerContext ctx) {
         if (countedConnection) {
             services.selfProtection().onDisconnect();
+            io.micrometer.core.instrument.Metrics
+                .counter("aiot.broker.disconnects", "reason", closeReason.name()).increment();
             countedConnection = false;
         }
         releaseQueued();

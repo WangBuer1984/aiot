@@ -5,6 +5,22 @@ import com.aiot.broker.cluster.JwtKeyRefresher;
 import com.aiot.broker.cluster.NodeIdentity;
 import com.aiot.broker.cluster.NodeRegistry;
 import com.aiot.broker.cluster.SelfProtection;
+import com.aiot.broker.cluster.DrainController;
+import com.aiot.broker.cluster.DirectoryReconciler;
+import com.aiot.broker.downlink.DownlinkDispatcher;
+import com.aiot.broker.downlink.DeliveryResultCache;
+import com.aiot.broker.grpc.BrokerGrpcServer;
+import com.aiot.broker.grpc.DownlinkService;
+import com.aiot.broker.session.SessionActor;
+import com.aiot.broker.session.SessionContext;
+import com.aiot.broker.session.SessionRegistry;
+import com.aiot.contract.v1.DeliverDownlinkRequest;
+import com.aiot.contract.v1.DeliverDownlinkResponse;
+import com.aiot.contract.v1.ForceDisconnectRequest;
+import com.aiot.contract.v1.ForceDisconnectResponse;
+import com.aiot.contract.v1.QueryDeliveryRequest;
+import com.aiot.contract.v1.QueryDeliveryResponse;
+import com.aiot.contract.v1.Owner;
 import com.aiot.broker.grpc.GrpcNodeClient;
 import com.aiot.broker.cluster.RevocationCache;
 import com.aiot.broker.config.BrokerNettyConfig;
@@ -52,7 +68,13 @@ public class BrokerRuntime implements SmartLifecycle {
     private RedisClient redisClient;
     private StatefulRedisConnection<String, String> redisConnection;
     private NodeRegistry nodeRegistry;
+    private NodeIdentity node;
     private GrpcNodeClient nodeClient;
+    private BrokerGrpcServer grpcServer;
+    private DrainController drainController;
+    private DirectoryReconciler reconciler;
+    private SessionRegistry registry;
+    private SelfProtection selfProtection;
     private KafkaIngressPublisher publisher;
     private ActorSystem<SessionSupervisor.Command> actorSystem;
     private MqttBrokerServer server;
@@ -77,7 +99,7 @@ public class BrokerRuntime implements SmartLifecycle {
 
     private void doStart() throws Exception {
         SslContext sslContext = sslContext();
-        NodeIdentity node = new NodeIdentity(
+        this.node = new NodeIdentity(
             properties.nodeId().isBlank() ? InetAddress.getLocalHost().getHostName() : properties.nodeId(),
             IdGenerator.nextUuidV7().toString()
         );
@@ -118,16 +140,17 @@ public class BrokerRuntime implements SmartLifecycle {
 
         RedisSessionDirectory directory = new RedisSessionDirectory(redis, node);
         publisher = new KafkaIngressPublisher(properties.kafkaBootstrapServers(), properties.kafkaMaxInFlight());
+        registry = new SessionRegistry();
         actorSystem = ActorSystem.create(
             SessionSupervisor.create(new SessionServices(
-                publisher, publisher, publisher, directory, node, properties.maxInFlightPerSession()
+                publisher, publisher, publisher, directory, node, properties.maxInFlightPerSession(), registry
             )),
             "aiot-broker"
         );
 
         BrokerNettyConfig nettyConfig = BrokerNettyConfig.defaults(properties.mqttHost(), properties.mqttPort())
             .withLimits(properties.maxMqttFrameBytes(), properties.minKeepAliveSeconds(), properties.maxKeepAliveSeconds());
-        SelfProtection selfProtection = new SelfProtection(
+        selfProtection = new SelfProtection(
             Clock.systemUTC(),
             properties.maxConnections(),
             properties.maxConnectRatePerSecond(),
@@ -142,12 +165,64 @@ public class BrokerRuntime implements SmartLifecycle {
         );
         mqttPort = server.start();
 
+        DownlinkDispatcher dispatcher = new DownlinkDispatcher(node, new DownlinkDispatcher.SessionSink() {
+            @Override
+            public java.util.Optional<SessionContext> find(com.aiot.common.model.SessionKey key) {
+                return registry.find(key).map(SessionRegistry.Entry::session);
+            }
+
+            @Override
+            public boolean deliver(SessionContext session, DeliverDownlinkRequest request) {
+                SessionRegistry.Entry entry = registry.find(session.sessionKey()).orElse(null);
+                if (entry == null) return false;
+                long remainingMs = Math.max(0L, request.getDeadlineEpochMs() - System.currentTimeMillis());
+                long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(remainingMs);
+                entry.ref().tell(new SessionActor.DeliverDownlink(
+                    request.getDeliveryId(), request.getMessageId(), request.getQos(),
+                    request.getTopic(), request.getPayload().toByteArray(), deadline));
+                return true;
+            }
+        }, new DeliveryResultCache());
+        DownlinkService downlinkService = new DownlinkService() {
+            @Override public DeliverDownlinkResponse deliver(DeliverDownlinkRequest request) {
+                return dispatcher.deliver(request);
+            }
+            @Override public QueryDeliveryResponse query(QueryDeliveryRequest request) {
+                return dispatcher.query(request.getDeliveryId());
+            }
+            @Override public ForceDisconnectResponse forceDisconnect(ForceDisconnectRequest request) {
+                SessionRegistry.Entry entry = registry.find(
+                    new com.aiot.common.model.SessionKey(request.getScope(), request.getEndpointId())).orElse(null);
+                boolean disconnected = entry != null && ownerMatches(request.getOwner(), entry.session());
+                if (disconnected) {
+                    entry.ref().tell(new SessionActor.DisconnectRequested(
+                        entry.session(), com.aiot.contract.v1.DisconnectReason.FORCED));
+                }
+                return ForceDisconnectResponse.newBuilder().setDisconnected(disconnected).build();
+            }
+        };
+        io.micrometer.core.instrument.Metrics.gauge(
+            "aiot.broker.connections", selfProtection, SelfProtection::connections);
+        io.micrometer.core.instrument.Metrics.gauge(
+            "aiot.broker.kafka.inflight", selfProtection, SelfProtection::kafkaInFlight);
+        grpcServer = new BrokerGrpcServer(downlinkService, properties.grpcPort());
+        grpcServer.start();
+        drainController = new DrainController(Executors.newSingleThreadScheduledExecutor(
+            Thread.ofPlatform().name("broker-drain").daemon(true).factory()));
+
         scheduler = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().name("broker-sync").daemon(true).factory()
         );
+        reconciler = new DirectoryReconciler(directory, session -> registry.find(session.sessionKey())
+            .ifPresent(entry -> entry.ref().tell(new SessionActor.DisconnectRequested(
+                session, com.aiot.contract.v1.DisconnectReason.SUPERSEDED))));
         schedule("node heartbeat", properties.heartbeatInterval().toMillis(), () -> nodeRegistry.beat().thenAccept(continuous -> {
             if (!continuous) {
-                log.warn("Node heartbeat was missing in Redis; directory entries of this node may have been treated as offline");
+                log.warn("Node heartbeat was missing in Redis; reconciling local sessions against the directory");
+                reconciler.reconcile(registry.contexts()).exceptionally(error -> {
+                    log.warn("Directory reconciliation failed: {}", error.toString());
+                    return null;
+                });
             }
         }));
         schedule("JWT key sync", properties.syncInterval().toMillis(), keyRefresher::refresh);
@@ -164,6 +239,15 @@ public class BrokerRuntime implements SmartLifecycle {
 
         log.info("aiot-broker started nodeId={} bootId={} mqttPort={} tls={}",
             node.nodeId(), node.bootId(), mqttPort, properties.tlsEnabled());
+    }
+
+    private boolean ownerMatches(Owner owner, SessionContext session) {
+        return owner != null
+            && node.nodeId().equals(owner.getNodeId())
+            && node.bootId().equals(owner.getBootId())
+            && owner.getEpoch() == session.epoch()
+            && java.util.Arrays.equals(owner.getConnectionId().toByteArray(),
+                com.aiot.common.id.IdGenerator.toBytes(session.connectionId()));
     }
 
     private SslContext sslContext() throws Exception {
@@ -206,6 +290,20 @@ public class BrokerRuntime implements SmartLifecycle {
         if (server != null) {
             server.stopAccepting();
         }
+        if (registry != null && drainController != null) {
+            java.util.List<Runnable> disconnects = new java.util.ArrayList<>();
+            registry.forEach(entry -> disconnects.add(() -> entry.ref().tell(
+                new SessionActor.DisconnectRequested(entry.session(),
+                    com.aiot.contract.v1.DisconnectReason.BROKER_SHUTDOWN))));
+            int remaining = drainController.drain(
+                disconnects, properties.drainRatePerSecond(), Duration.ofSeconds(10));
+            if (remaining > 0) {
+                log.warn("Drain deadline reached with {} sessions not yet disconnected", remaining);
+            }
+        }
+        if (drainController != null) {
+            // 控制器内部线程只服务本次排空
+        }
         if (actorSystem != null) {
             // 先停会话：每个 SessionActor 在停止时写出下线事件并清除目录归属
             actorSystem.terminate();
@@ -214,6 +312,9 @@ public class BrokerRuntime implements SmartLifecycle {
             } catch (Exception e) {
                 log.warn("Actor system did not terminate cleanly: {}", e.toString());
             }
+        }
+        if (grpcServer != null) {
+            grpcServer.close();
         }
         if (server != null) {
             server.close();

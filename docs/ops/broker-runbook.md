@@ -36,6 +36,12 @@
 | `qos0-rate` / `qos0-burst` | | `200` / `200` | 单连接 QoS 0 的 token-bucket 速率与突发上限，超出直接丢弃并计数。 |
 | `heartbeat-interval` / `heartbeat-ttl` | | `5s` / `15s` | 节点心跳的刷新间隔与过期时间。 |
 | `sync-interval` | | `2s` | 从 Redis 同步 JWT 公钥与吊销名单的间隔，即吊销生效的最大延迟。 |
+| `grpc-port` | | `9090` | 平台到 Broker 的 gRPC 端口（投递、核查、强制断连）。 |
+| `advertised-grpc-address` | | 空 | 写入 Redis 供其他节点发现本节点 gRPC 的地址；为空时用 `mqtt-host:grpc-port`。 |
+| `max-connections` / `max-connect-rate-per-second` | | `50000` / `1000` | 自保护的连接数与建连速率阈值，超限拒绝新 CONNECT（`0x03`）。 |
+| `max-off-heap-bytes` | | `1073741824` | Netty 堆外内存阈值，超过就绪探针失败。 |
+| `drain-rate-per-second` | | `200` | 停机时每秒断开的存量连接数。 |
+| `reconcile-batch-size` / `reconcile-interval` | | `512` / `250ms` | 目录补偿每批条数与调度间隔。 |
 
 ## 3. Redis 键
 
@@ -140,3 +146,14 @@ redis-cli HGETALL aiot:session:prod:tbox-017
 | 历史积压下的回执通道 | 向 history 注入积压的同时发 `reply` 上行 | control Topic 的写入延迟不受 history 积压影响 |
 
 压缩炸弹拦截属于平台侧解码，在 `aiot-platform` 的计划中验证。
+
+## 11. 下行投递、集群治理与指标
+
+- **gRPC 控制面**：平台调用 `DeliverDownlink`、`QueryDelivery`、`ForceDisconnect`。三个请求都携带完整归属快照 `Owner(nodeId, bootId, connectionId, epoch)`，任一不符即 `NOT_SENT` 或空操作；Broker 不会操作不属于该快照的连接。
+- **投递结果**：QoS 1 在 MQTT `PUBACK` 后记录 `PUBACKED`；QoS 0 只记录 `SENT_UNCONFIRMED`；断连时未确认的在途投递记录 `UNACKED_ON_DISCONNECT`。结果写入 `aiot.ingress.control.v1`，记录头 `kind=delivery`。
+- **去重与查询**：同一 `deliveryId` 只投递一次，重复请求返回首次结果；Broker 重启后缓存丢失，`QueryDelivery` 返回 `UNKNOWN`。
+- **跨节点踢线**：新连接注册时若目录显示旧归属在其他节点，Broker 通过 `aiot:node:{nodeId}:addr` 找到旧节点并异步发送 `ForceDisconnect`。
+- **自保护**：连接数、建连速率、堆外内存、Kafka 在途四个阈值独立判断；任一超限时不接受新 CONNECT。当前就绪状态由 `SelfProtection.isReady()` 提供，HTTP 探针接线待后续补充。
+- **停机排空**：停止接入后按 `drain-rate-per-second` 分批向存量会话发送 `BROKER_SHUTDOWN`，再关闭 Netty、Kafka 与 Redis。
+- **目录核对**：节点心跳丢失或 Redis 恢复后，只读取目录核对本地会话；归属不符或目录缺失时断开本地会话，不覆盖目录。
+- **指标**：`aiot.broker.connections`、`aiot.broker.kafka.inflight`、`aiot.broker.downlink.results{outcome}`、`aiot.broker.disconnects{reason}`；标签只用低基数维度，禁止使用 `endpointId`。

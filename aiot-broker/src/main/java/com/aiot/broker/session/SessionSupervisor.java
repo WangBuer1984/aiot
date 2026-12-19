@@ -10,9 +10,7 @@ import org.apache.pekko.actor.typed.javadsl.ActorContext;
 import org.apache.pekko.actor.typed.javadsl.Behaviors;
 import org.apache.pekko.actor.typed.javadsl.Receive;
 
-import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 
 /** 仅负责生命周期。PUBLISH 由连接直接投递给自己的匿名子 Actor。 */
 public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.Command> {
@@ -23,11 +21,8 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
 
     private record SessionStopped(SessionKey key, ActorRef<SessionActor.Command> ref) implements Command {}
 
-    private record ActiveSession(SessionContext session, ActorRef<SessionActor.Command> ref,
-                                 SessionActor.OutboundFrameSink sink) {}
-
     private final SessionServices services;
-    private final Map<SessionKey, ActiveSession> sessions = new ConcurrentHashMap<>();
+    private final SessionRegistry sessions;
 
     public static Behavior<Command> create(SessionServices services) {
         return Behaviors.setup(ctx -> new SessionSupervisor(ctx, services));
@@ -36,6 +31,7 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
     private SessionSupervisor(ActorContext<Command> context, SessionServices services) {
         super(context);
         this.services = services;
+        this.sessions = services.registry();
     }
 
     @Override
@@ -54,7 +50,7 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
             services.unregister(session);
             return this;
         }
-        ActiveSession existing = sessions.get(key);
+        SessionRegistry.Entry existing = sessions.find(key).orElse(null);
         if (existing != null) {
             SessionContext current = existing.session();
             if (!takesOver(session, current)) {
@@ -73,7 +69,7 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
         // 先把 ActorRef 交给连接，再让 Actor 运行：连接关闭时 channelInactive 才能找到它并投递停止指令
         msg.sink().opened(ref);
         getContext().watchWith(ref, new SessionStopped(key, ref));
-        sessions.put(key, new ActiveSession(session, ref, msg.sink()));
+        sessions.put(key, new SessionRegistry.Entry(session, ref, msg.sink()));
         return this;
     }
 
@@ -90,10 +86,7 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
     }
 
     private Behavior<Command> onSessionStopped(SessionStopped msg) {
-        ActiveSession active = sessions.get(msg.key());
-        if (active != null && active.ref().equals(msg.ref())) {
-            sessions.remove(msg.key());
-        }
+        sessions.remove(msg.key(), msg.ref());
         return this;
     }
 }

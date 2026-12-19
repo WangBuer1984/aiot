@@ -68,6 +68,8 @@ public final class DownlinkDispatcher {
 
     private DeliverDownlinkResponse remember(String deliveryId, DeliverStatus status, String reason) {
         cache.put(deliveryId, status, reason);
+        io.micrometer.core.instrument.Metrics
+            .counter("aiot.broker.downlink.results", "outcome", status.name()).increment();
         return response(status, reason);
     }
 
