@@ -28,11 +28,20 @@ public final class DownlinkDispatcher {
     private final NodeIdentity self;
     private final SessionSink sink;
     private final DeliveryResultCache cache;
+    private final io.micrometer.core.instrument.MeterRegistry meterRegistry;
 
     public DownlinkDispatcher(NodeIdentity self, SessionSink sink, DeliveryResultCache cache) {
+        this(self, sink, cache, io.micrometer.core.instrument.Metrics.globalRegistry);
+    }
+
+    public DownlinkDispatcher(
+        NodeIdentity self, SessionSink sink, DeliveryResultCache cache,
+        io.micrometer.core.instrument.MeterRegistry meterRegistry
+    ) {
         this.self = self;
         this.sink = sink;
         this.cache = cache;
+        this.meterRegistry = meterRegistry;
     }
 
     public synchronized DeliverDownlinkResponse deliver(DeliverDownlinkRequest request) {
@@ -68,8 +77,7 @@ public final class DownlinkDispatcher {
 
     private DeliverDownlinkResponse remember(String deliveryId, DeliverStatus status, String reason) {
         cache.put(deliveryId, status, reason);
-        io.micrometer.core.instrument.Metrics
-            .counter("aiot.broker.downlink.results", "outcome", status.name()).increment();
+        meterRegistry.counter("aiot.broker.downlink.results", "outcome", status.name()).increment();
         return response(status, reason);
     }
 

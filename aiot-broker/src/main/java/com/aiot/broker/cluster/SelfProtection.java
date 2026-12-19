@@ -83,4 +83,8 @@ public final class SelfProtection {
     public int kafkaInFlight() {
         return kafkaInFlight;
     }
+
+    public long offHeapBytes() {
+        return offHeapBytes;
+    }
 }

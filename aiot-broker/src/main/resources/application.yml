@@ -18,3 +18,18 @@ aiot:
     kafka-bootstrap-servers: ${AIOT_KAFKA_BOOTSTRAP:127.0.0.1:9092}
     qos0-rate: 200
     qos0-burst: 200
+
+management:
+  server:
+    port: 9091
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      group:
+        readiness:
+          include: readinessState,brokerReadiness

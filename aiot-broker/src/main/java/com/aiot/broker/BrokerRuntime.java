@@ -64,6 +64,7 @@ public class BrokerRuntime implements SmartLifecycle {
     private static final Logger log = LoggerFactory.getLogger(BrokerRuntime.class);
 
     private final BrokerProperties properties;
+    private final io.micrometer.core.instrument.MeterRegistry meterRegistry;
 
     private RedisClient redisClient;
     private StatefulRedisConnection<String, String> redisConnection;
@@ -83,8 +84,9 @@ public class BrokerRuntime implements SmartLifecycle {
     private volatile int mqttPort;
     private volatile boolean running;
 
-    public BrokerRuntime(BrokerProperties properties) {
+    public BrokerRuntime(BrokerProperties properties, io.micrometer.core.instrument.MeterRegistry meterRegistry) {
         this.properties = properties;
+        this.meterRegistry = meterRegistry;
     }
 
     @Override
@@ -183,7 +185,7 @@ public class BrokerRuntime implements SmartLifecycle {
                     request.getTopic(), request.getPayload().toByteArray(), deadline));
                 return true;
             }
-        }, new DeliveryResultCache());
+        }, new DeliveryResultCache(), meterRegistry);
         DownlinkService downlinkService = new DownlinkService() {
             @Override public DeliverDownlinkResponse deliver(DeliverDownlinkRequest request) {
                 if (reconciling.get()) {
@@ -209,10 +211,8 @@ public class BrokerRuntime implements SmartLifecycle {
                 return ForceDisconnectResponse.newBuilder().setDisconnected(disconnected).build();
             }
         };
-        io.micrometer.core.instrument.Metrics.gauge(
-            "aiot.broker.connections", selfProtection, SelfProtection::connections);
-        io.micrometer.core.instrument.Metrics.gauge(
-            "aiot.broker.kafka.inflight", selfProtection, SelfProtection::kafkaInFlight);
+        meterRegistry.gauge("aiot.broker.connections", selfProtection, SelfProtection::connections);
+        meterRegistry.gauge("aiot.broker.kafka.inflight", selfProtection, SelfProtection::kafkaInFlight);
         grpcServer = new BrokerGrpcServer(downlinkService, properties.grpcPort());
         grpcServer.start();
         drainController = new DrainController(Executors.newSingleThreadScheduledExecutor(
@@ -308,6 +308,10 @@ public class BrokerRuntime implements SmartLifecycle {
 
     private <T> T await(CompletionStage<T> stage) throws Exception {
         return stage.toCompletableFuture().get(properties.redisTimeout().toMillis() + 1_000, TimeUnit.MILLISECONDS);
+    }
+
+    public SelfProtection selfProtection() {
+        return selfProtection;
     }
 
     @Override

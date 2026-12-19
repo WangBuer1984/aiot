@@ -153,7 +153,7 @@ redis-cli HGETALL aiot:session:prod:tbox-017
 - **投递结果**：QoS 1 在 MQTT `PUBACK` 后记录 `PUBACKED`；QoS 0 只记录 `SENT_UNCONFIRMED`；断连时未确认的在途投递记录 `UNACKED_ON_DISCONNECT`。结果写入 `aiot.ingress.control.v1`，记录头 `kind=delivery`。
 - **去重与查询**：同一 `deliveryId` 只投递一次，重复请求返回首次结果；Broker 重启后缓存丢失，`QueryDelivery` 返回 `UNKNOWN`。
 - **跨节点踢线**：新连接注册时若目录显示旧归属在其他节点，Broker 通过 `aiot:node:{nodeId}:addr` 找到旧节点并异步发送 `ForceDisconnect`。
-- **自保护**：连接数、建连速率、堆外内存、Kafka 在途四个阈值独立判断；任一超限时不接受新 CONNECT。当前就绪状态由 `SelfProtection.isReady()` 提供，HTTP 探针接线待后续补充。
+- **自保护**：连接数、建连速率、堆外内存、Kafka 在途四个阈值独立判断；任一超限时不接受新 CONNECT。就绪探针 `/actuator/health/readiness`（管理端口 `9091`）包含 `brokerReadiness`，任一阈值超限返回 DOWN；指标经 `/actuator/prometheus` 暴露。
 - **停机排空**：停止接入后按 `drain-rate-per-second` 分批向存量会话发送 `BROKER_SHUTDOWN`，再关闭 Netty、Kafka 与 Redis。
 - **目录核对**：节点心跳丢失或 Redis 恢复后，只读取目录核对本地会话；归属不符或目录缺失时断开本地会话，不覆盖目录。
 - **指标**：`aiot.broker.connections`、`aiot.broker.kafka.inflight`、`aiot.broker.downlink.results{outcome}`、`aiot.broker.disconnects{reason}`；标签只用低基数维度，禁止使用 `endpointId`。

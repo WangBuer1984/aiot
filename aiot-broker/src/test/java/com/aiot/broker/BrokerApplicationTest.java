@@ -162,7 +162,7 @@ class BrokerApplicationTest {
     @Test
     void stoppingTheBrokerReportsRemainingSessionsAsBrokerShutdownAndRemovesItsHeartbeat() throws Exception {
         RedisCommands<String, String> redis = redisConnection.sync();
-        BrokerRuntime second = new BrokerRuntime(properties("broker-it-2", false));
+        BrokerRuntime second = new BrokerRuntime(properties("broker-it-2", false), new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
         second.start();
         String jwt = issuer.issue(new DeviceClaims(
             "tbox-018", "prod", "tbox-m1", "tbox-m1-r3", 1L, "jti-2", Instant.now().plusSeconds(600)
@@ -191,7 +191,7 @@ class BrokerApplicationTest {
 
     @Test
     void refusesToStartWithTlsEnabledButNoCertificate() {
-        BrokerRuntime misconfigured = new BrokerRuntime(properties("broker-it-3", true));
+        BrokerRuntime misconfigured = new BrokerRuntime(properties("broker-it-3", true), new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
 
         IllegalStateException failure = assertThrows(IllegalStateException.class, misconfigured::start);
         assertTrue(failure.getMessage().contains("tls-certificate"));
