@@ -14,6 +14,7 @@ public record BootstrapProperties(
     Duration jwtJitter,
     String jwtKid,
     String jwtPrivateKey,
+    String jwtPublicKey,
     String redisUri,
     int keepAliveSeconds,
     long retryAfterMs,

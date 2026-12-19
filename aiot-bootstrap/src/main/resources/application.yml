@@ -15,6 +15,7 @@ aiot:
     jwt-jitter: 2h
     jwt-kid: ${AIOT_JWT_KID:k1}
     jwt-private-key: ${AIOT_JWT_PRIVATE_KEY:}
+    jwt-public-key: ${AIOT_JWT_PUBLIC_KEY:}
     redis-uri: ${AIOT_REDIS_URI:redis://127.0.0.1:6379}
     keep-alive-seconds: 60
     retry-after-ms: 1000
