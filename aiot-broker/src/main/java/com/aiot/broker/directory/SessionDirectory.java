@@ -16,9 +16,19 @@ public interface SessionDirectory {
     CompletionStage<Boolean> unregister(SessionKey key, long epoch, UUID connectionId);
 
     /** previousNodeId 为空串表示建连前目录中没有归属。 */
-    record Registration(long epoch, String previousNodeId, String previousBootId, String previousConnectionId) {
+    record Registration(
+        long epoch,
+        String previousNodeId,
+        String previousBootId,
+        String previousConnectionId,
+        long previousEpoch
+    ) {
+        public Registration(long epoch, String previousNodeId, String previousBootId, String previousConnectionId) {
+            this(epoch, previousNodeId, previousBootId, previousConnectionId, 0L);
+        }
+
         public Registration(long epoch, String previousNodeId, String previousBootId) {
-            this(epoch, previousNodeId, previousBootId, "");
+            this(epoch, previousNodeId, previousBootId, "", 0L);
         }
 
         public boolean hadPreviousOwner() {

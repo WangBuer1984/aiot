@@ -4,6 +4,7 @@ package com.aiot.broker;
 import com.aiot.broker.cluster.JwtKeyRefresher;
 import com.aiot.broker.cluster.NodeIdentity;
 import com.aiot.broker.cluster.NodeRegistry;
+import com.aiot.broker.grpc.GrpcNodeClient;
 import com.aiot.broker.cluster.RevocationCache;
 import com.aiot.broker.config.BrokerNettyConfig;
 import com.aiot.broker.config.BrokerProperties;
@@ -50,6 +51,7 @@ public class BrokerRuntime implements SmartLifecycle {
     private RedisClient redisClient;
     private StatefulRedisConnection<String, String> redisConnection;
     private NodeRegistry nodeRegistry;
+    private GrpcNodeClient nodeClient;
     private KafkaIngressPublisher publisher;
     private ActorSystem<SessionSupervisor.Command> actorSystem;
     private MqttBrokerServer server;
@@ -91,7 +93,20 @@ public class BrokerRuntime implements SmartLifecycle {
         DeviceJwtVerifier verifier = new DeviceJwtVerifier();
         JwtKeyRefresher keyRefresher = new JwtKeyRefresher(redis, verifier);
         RevocationCache revocations = new RevocationCache(redis, Clock.systemUTC());
-        nodeRegistry = new NodeRegistry(redis, node, properties.heartbeatTtl());
+        String advertised = properties.advertisedGrpcAddress().isEmpty()
+            ? properties.mqttHost() + ":" + properties.grpcPort()
+            : properties.advertisedGrpcAddress();
+        nodeRegistry = new NodeRegistry(redis, node, properties.heartbeatTtl(), advertised);
+        nodeClient = new GrpcNodeClient(nodeId -> {
+            String address;
+            try {
+                address = nodeRegistry.addressOf(nodeId).toCompletableFuture().join();
+            } catch (RuntimeException e) {
+                return null;
+            }
+            if (address == null || address.isBlank()) return null;
+            return io.grpc.ManagedChannelBuilder.forTarget(address).usePlaintext().build();
+        });
 
         // 启动时必须先拿到公钥、吊销名单并写出首个心跳，否则宁可启动失败也不带着空状态接入终端
         if (await(keyRefresher.refresh()) == 0) {
@@ -113,7 +128,8 @@ public class BrokerRuntime implements SmartLifecycle {
             .withLimits(properties.maxMqttFrameBytes(), properties.minKeepAliveSeconds(), properties.maxKeepAliveSeconds());
         server = new MqttBrokerServer(
             new ConnectionServices(nettyConfig, verifier, revocations, directory, actorSystem, Clock.systemUTC(),
-                IngressBudget.defaults(properties.maxInFlightPerSession(), properties.qos0Rate(), properties.qos0Burst())),
+                IngressBudget.defaults(properties.maxInFlightPerSession(), properties.qos0Rate(), properties.qos0Burst()),
+                node, nodeClient),
             sslContext
         );
         mqttPort = server.start();
@@ -204,6 +220,9 @@ public class BrokerRuntime implements SmartLifecycle {
             } catch (Exception e) {
                 log.warn("Could not remove node heartbeat: {}", e.toString());
             }
+        }
+        if (nodeClient != null) {
+            nodeClient.close();
         }
         if (redisConnection != null) {
             redisConnection.close();

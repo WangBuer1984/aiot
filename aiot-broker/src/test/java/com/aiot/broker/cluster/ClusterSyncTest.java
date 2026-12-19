@@ -62,7 +62,7 @@ class ClusterSyncTest {
 
     @Test
     void heartbeatKeepsOneExpiringKeyPerNodeAndDetectsItsLoss() throws Exception {
-        NodeRegistry registry = new NodeRegistry(connection.async(), new NodeIdentity("broker-a", "boot-a1"), Duration.ofSeconds(15));
+        NodeRegistry registry = new NodeRegistry(connection.async(), new NodeIdentity("broker-a", "boot-a1"), Duration.ofSeconds(15), "broker-a:9090");
 
         assertTrue(await(registry.beat()));
         assertEquals("boot-a1", redis.get("aiot:node:broker-a:hb"));
@@ -81,8 +81,8 @@ class ClusterSyncTest {
 
     @Test
     void lateResignationCannotDeleteTheNextBootsHeartbeat() throws Exception {
-        NodeRegistry old = new NodeRegistry(connection.async(), new NodeIdentity("broker-a", "boot-a1"), Duration.ofSeconds(15));
-        NodeRegistry current = new NodeRegistry(connection.async(), new NodeIdentity("broker-a", "boot-a2"), Duration.ofSeconds(15));
+        NodeRegistry old = new NodeRegistry(connection.async(), new NodeIdentity("broker-a", "boot-a1"), Duration.ofSeconds(15), "broker-a:9090");
+        NodeRegistry current = new NodeRegistry(connection.async(), new NodeIdentity("broker-a", "boot-a2"), Duration.ofSeconds(15), "broker-a:9090");
         await(old.beat());
         await(current.beat());
 
@@ -95,8 +95,8 @@ class ClusterSyncTest {
 
     @Test
     void restartedNodeDoesNotMistakeThePreviousBootForItsOwnHeartbeat() throws Exception {
-        NodeRegistry previousBoot = new NodeRegistry(connection.async(), new NodeIdentity("broker-a", "boot-a1"), Duration.ofSeconds(15));
-        NodeRegistry currentBoot = new NodeRegistry(connection.async(), new NodeIdentity("broker-a", "boot-a2"), Duration.ofSeconds(15));
+        NodeRegistry previousBoot = new NodeRegistry(connection.async(), new NodeIdentity("broker-a", "boot-a1"), Duration.ofSeconds(15), "broker-a:9090");
+        NodeRegistry currentBoot = new NodeRegistry(connection.async(), new NodeIdentity("broker-a", "boot-a2"), Duration.ofSeconds(15), "broker-a:9090");
         await(previousBoot.beat());
 
         assertTrue(await(currentBoot.beat()));

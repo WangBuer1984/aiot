@@ -1,7 +1,9 @@
 // aiot-broker/src/main/java/com/aiot/broker/transport/ConnectionServices.java
 package com.aiot.broker.transport;
 
+import com.aiot.broker.cluster.NodeIdentity;
 import com.aiot.broker.cluster.RevocationCheck;
+import com.aiot.broker.grpc.NodeClient;
 import com.aiot.broker.config.BrokerNettyConfig;
 import com.aiot.broker.directory.SessionDirectory;
 import com.aiot.broker.session.SessionSupervisor;
@@ -18,5 +20,7 @@ public record ConnectionServices(
     SessionDirectory directory,
     ActorRef<SessionSupervisor.Command> supervisor,
     Clock clock,
-    IngressBudget budget
+    IngressBudget budget,
+    NodeIdentity node,
+    NodeClient nodeClient
 ) {}

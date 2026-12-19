@@ -34,7 +34,7 @@ public final class RedisSessionDirectory implements SessionDirectory {
         redis.call('HSET', KEYS[1], 'epoch', string.format('%.0f', epoch),
                    'node', ARGV[1], 'boot', ARGV[2], 'connectionId', ARGV[4])
         redis.call('SADD', KEYS[2], ARGV[3])
-        return {epoch, old[1] or '', old[2] or '', old[3] or ''}
+        return {epoch, old[1] or '', old[2] or '', old[3] or '', old[4] or ''}
         """;
 
     // 正常注销必须比较 ARGV[5] 的 epoch；仅丢回包补偿不知道 epoch，按唯一建连令牌清理。
@@ -80,7 +80,8 @@ public final class RedisSessionDirectory implements SessionDirectory {
                 REGISTER, ScriptOutputType.MULTI, new String[]{RedisKeys.session(key), nodeSessionsKey},
                 self.nodeId(), self.bootId(), key.canonicalKey(), attempt.connectionId()
             ).thenApply(reply -> new Registration((Long) reply.get(0), (String) reply.get(1),
-                (String) reply.get(2), (String) reply.get(3)));
+                (String) reply.get(2), (String) reply.get(3),
+                reply.get(4) == null ? 0L : Long.parseLong((String) reply.get(4))));
         } catch (RuntimeException failure) {
             registration = CompletableFuture.failedFuture(failure);
         }

@@ -93,7 +93,9 @@ class MqttBrokerTest {
             directory,
             system,
             Clock.systemUTC(),
-            IngressBudget.defaults(16)
+            IngressBudget.defaults(16),
+            SessionTestKit.NODE,
+            SessionTestKit.NOOP_NODE_CLIENT
         );
         server = new MqttBrokerServer(services, null);
         port = server.start();

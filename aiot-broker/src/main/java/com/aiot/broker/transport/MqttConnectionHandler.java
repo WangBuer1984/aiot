@@ -6,6 +6,8 @@ import com.aiot.broker.ingress.IngressTopicClassifier;
 import com.aiot.broker.session.SessionActor;
 import com.aiot.broker.session.SessionContext;
 import com.aiot.broker.session.SessionSupervisor;
+import com.aiot.contract.v1.Owner;
+import com.google.protobuf.ByteString;
 import com.aiot.common.auth.DeviceClaims;
 import com.aiot.common.auth.InvalidTokenException;
 import com.aiot.common.id.IdGenerator;
@@ -219,8 +221,35 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         long readerIdleSeconds = Math.round(keepAlive * 1.5);
         ctx.pipeline().replace("idleHandler", "idleHandler", new IdleStateHandler(readerIdleSeconds, 0, 0, TimeUnit.SECONDS));
 
+        // 新连接从其他节点接管了归属：异步通知旧节点断开旧连接，不阻塞建连
+        String previousNode = registration.previousNodeId();
+        if (previousNode != null && !previousNode.isEmpty() && !previousNode.equals(services.node().nodeId())) {
+            Owner previousOwner = Owner.newBuilder()
+                .setNodeId(previousNode)
+                .setBootId(registration.previousBootId())
+                .setConnectionId(ByteString.copyFrom(
+                    IdGenerator.toBytes(parseUuid(registration.previousConnectionId()))))
+                .setEpoch(registration.previousEpoch())
+                .build();
+            services.nodeClient().forceDisconnect(previousNode, sessionKey.scope(), sessionKey.clientId(),
+                    previousOwner, "SUPERSEDED")
+                .whenComplete((disconnected, failure) -> {
+                    if (failure != null) {
+                        log.warn("Cross-node ForceDisconnect to {} failed: {}", previousNode, failure.toString());
+                    }
+                });
+        }
+
         // CONNACK 与 CONNECT 后暂存报文的派发推迟到 SessionActor.opened()，避免 Actor 未就绪时丢失首批 PUBLISH
         services.supervisor().tell(new SessionSupervisor.OpenSession(session, sink.bind(ctx)));
+    }
+
+    private static java.util.UUID parseUuid(String value) {
+        try {
+            return java.util.UUID.fromString(value);
+        } catch (IllegalArgumentException e) {
+            return new java.util.UUID(0L, 0L);
+        }
     }
 
     private void onSessionOpened(ChannelHandlerContext ctx) {

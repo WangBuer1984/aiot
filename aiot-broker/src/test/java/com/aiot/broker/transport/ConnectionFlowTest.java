@@ -3,6 +3,7 @@ package com.aiot.broker.transport;
 import com.aiot.broker.config.BrokerNettyConfig;
 import com.aiot.broker.session.SessionActor;
 import com.aiot.broker.session.SessionSupervisor;
+import com.aiot.broker.session.SessionTestKit;
 import com.aiot.broker.session.SessionTestKit.InMemoryDirectory;
 import com.aiot.common.auth.DeviceClaims;
 import com.aiot.common.auth.DeviceJwtIssuer;
@@ -60,7 +61,7 @@ class ConnectionFlowTest {
         token = new DeviceJwtIssuer("key", (ECPrivateKey) pair.getPrivate()).issue(
             new DeviceClaims("box", "prod", "p", "v", 1, "jti", Instant.now().plusSeconds(120)));
         var services = new ConnectionServices(BrokerNettyConfig.defaults("localhost", 0), verifier,
-            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(), budget);
+            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(), budget, SessionTestKit.NODE, SessionTestKit.NOOP_NODE_CLIENT);
         channel.pipeline().addLast("idleHandler", new IdleStateHandler(10, 0, 0));
         channel.pipeline().addLast(new MqttConnectionHandler(services));
     }
@@ -160,7 +161,7 @@ class ConnectionFlowTest {
 
         var nodeChannel = new EmbeddedChannel();
         var nodeServices = new ConnectionServices(BrokerNettyConfig.defaults("localhost", 0), verifier,
-            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(), shared);
+            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(), shared, SessionTestKit.NODE, SessionTestKit.NOOP_NODE_CLIENT);
         nodeChannel.pipeline().addLast("idleHandler", new IdleStateHandler(10, 0, 0));
         nodeChannel.pipeline().addLast(new MqttConnectionHandler(nodeServices));
         try {
@@ -215,7 +216,7 @@ class ConnectionFlowTest {
         // 替换 budget 以便精确控制；重新建连
         var newChannel = new EmbeddedChannel();
         var newServices = new ConnectionServices(BrokerNettyConfig.defaults("localhost", 0), verifier,
-            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(), rateBudget);
+            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(), rateBudget, SessionTestKit.NODE, SessionTestKit.NOOP_NODE_CLIENT);
         newChannel.pipeline().addLast("idleHandler", new IdleStateHandler(10, 0, 0));
         newChannel.pipeline().addLast(new MqttConnectionHandler(newServices));
         try {
@@ -247,7 +248,7 @@ class ConnectionFlowTest {
             1, 1);
         var nodeChannel = new EmbeddedChannel();
         var nodeServices = new ConnectionServices(BrokerNettyConfig.defaults("localhost", 0), verifier,
-            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(), rateBudget);
+            (endpoint, jti) -> false, directory, supervisor.ref(), Clock.systemUTC(), rateBudget, SessionTestKit.NODE, SessionTestKit.NOOP_NODE_CLIENT);
         nodeChannel.pipeline().addLast("idleHandler", new IdleStateHandler(10, 0, 0));
         nodeChannel.pipeline().addLast(new MqttConnectionHandler(nodeServices));
         try {

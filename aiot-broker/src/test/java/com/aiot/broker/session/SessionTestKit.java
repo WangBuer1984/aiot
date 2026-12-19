@@ -4,11 +4,13 @@ package com.aiot.broker.session;
 import com.aiot.broker.cluster.NodeIdentity;
 import com.aiot.broker.directory.SessionDirectory;
 import com.aiot.broker.ingress.DeliveryResultPublisher;
+import com.aiot.broker.grpc.NodeClient;
 import com.aiot.broker.ingress.IngressPublisher;
 import com.aiot.broker.ingress.SessionEventPublisher;
 import com.aiot.common.model.RawIngressEvent;
 import com.aiot.common.model.SessionKey;
 import com.aiot.contract.v1.DeliveryResult;
+import com.aiot.contract.v1.Owner;
 import com.aiot.contract.v1.DisconnectReason;
 import com.aiot.contract.v1.SessionEvent;
 import org.apache.pekko.actor.typed.ActorRef;
@@ -28,6 +30,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class SessionTestKit {
 
     public static final NodeIdentity NODE = new NodeIdentity("broker-test", "boot-1");
+    public static final NodeClient NOOP_NODE_CLIENT =
+        (nodeId, scope, endpointId, owner, reason) -> CompletableFuture.completedFuture(false);
     private static final AtomicLong ORDER = new AtomicLong();
 
     private SessionTestKit() {}

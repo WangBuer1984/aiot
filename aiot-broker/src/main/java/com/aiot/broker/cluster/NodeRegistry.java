@@ -22,12 +22,21 @@ public final class NodeRegistry {
     private final RedisAsyncCommands<String, String> redis;
     private final NodeIdentity self;
     private final Duration ttl;
+    private final String advertisedAddress;
     private volatile boolean announced;
 
-    public NodeRegistry(RedisAsyncCommands<String, String> redis, NodeIdentity self, Duration ttl) {
+    public NodeRegistry(
+        RedisAsyncCommands<String, String> redis, NodeIdentity self, Duration ttl, String advertisedAddress
+    ) {
         this.redis = redis;
         this.self = self;
         this.ttl = ttl;
+        this.advertisedAddress = advertisedAddress;
+    }
+
+    /** 读取其他节点登记的 gRPC 地址；未登记或已过期返回空。 */
+    public CompletionStage<String> addressOf(String nodeId) {
+        return redis.get(RedisKeys.nodeAddress(nodeId));
     }
 
     /**
@@ -37,11 +46,13 @@ public final class NodeRegistry {
     public CompletionStage<Boolean> beat() {
         boolean first = !announced;
         return redis.setGet(RedisKeys.nodeHeartbeat(self.nodeId()), self.bootId(), SetArgs.Builder.px(ttl.toMillis()))
-            .thenCompose(previous -> redis.sadd(RedisKeys.NODES, self.nodeId() + ":" + self.bootId())
-                .thenApply(added -> {
-                    announced = true;
-                    return first || self.bootId().equals(previous);
-                }));
+            .thenCompose(previous -> redis.set(
+                    RedisKeys.nodeAddress(self.nodeId()), advertisedAddress, SetArgs.Builder.px(ttl.toMillis()))
+                .thenCompose(ignored -> redis.sadd(RedisKeys.NODES, self.nodeId() + ":" + self.bootId())
+                    .thenApply(added -> {
+                        announced = true;
+                        return first || self.bootId().equals(previous);
+                    })));
     }
 
     /** 原子删除本次启动的心跳；迟到的退出不能使新进程离线。 */

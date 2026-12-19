@@ -26,6 +26,11 @@ public final class RedisKeys {
         return "aiot:node:" + nodeId + ":hb";
     }
 
+    /** String：值为该节点的 gRPC 地址 host:port，与心跳同 TTL。 */
+    public static String nodeAddress(String nodeId) {
+        return "aiot:node:" + nodeId + ":addr";
+    }
+
     /** Set：该节点本次启动持有的会话键。与 register 脚本内拼接的键必须一致。 */
     public static String nodeSessions(NodeIdentity node) {
         return "aiot:node:" + node.nodeId() + ":" + node.bootId() + ":sessions";
