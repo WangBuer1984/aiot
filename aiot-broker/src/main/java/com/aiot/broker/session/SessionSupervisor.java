@@ -79,7 +79,8 @@ public final class SessionSupervisor extends AbstractBehavior<SessionSupervisor.
      */
     private static boolean takesOver(SessionContext incoming, SessionContext current) {
         if (!incoming.directoryHadPreviousOwner()) {
-            return true;
+            // 目录没有旧归属时，按发起注册的本地序号决定，避免延迟到达的旧 OpenSession 顶掉新连接。
+            return incoming.registrationOrder() > current.registrationOrder();
         }
         return incoming.epoch() > current.epoch()
             || (incoming.epoch() == current.epoch() && incoming.registrationOrder() > current.registrationOrder());

@@ -15,6 +15,7 @@ import io.netty.handler.codec.mqtt.MqttMessage;
 import io.netty.handler.codec.mqtt.MqttMessageBuilders;
 import io.netty.handler.codec.mqtt.MqttMessageType;
 import io.netty.handler.codec.mqtt.MqttQoS;
+import io.netty.handler.codec.mqtt.MqttMessageIdVariableHeader;
 import io.netty.handler.codec.mqtt.MqttPubAckMessage;
 import io.netty.handler.codec.mqtt.MqttPublishMessage;
 import io.netty.handler.timeout.IdleStateHandler;
@@ -291,6 +292,16 @@ class ConnectionFlowTest {
 
         assertTrue(channel.isActive(), "a stalled QoS 0 write must not close the connection");
         assertEquals(1, budget.droppedQos0());
+    }
+
+    @Test
+    void pubackForDownlinkIsForwardedToTheSession() throws Exception {
+        connect();
+        channel.writeInbound(new MqttPubAckMessage(
+            new MqttFixedHeader(MqttMessageType.PUBACK, false, MqttQoS.AT_MOST_ONCE, false, 0),
+            MqttMessageIdVariableHeader.from(42)));
+        channel.runPendingTasks();
+        assertEquals(42, actor.expectMessageClass(SessionActor.DownlinkPubAck.class).packetId());
     }
 
     @Test

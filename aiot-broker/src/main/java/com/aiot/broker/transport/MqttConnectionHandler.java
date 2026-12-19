@@ -27,6 +27,7 @@ import io.netty.handler.codec.mqtt.MqttFixedHeader;
 import io.netty.handler.codec.mqtt.MqttMessage;
 import io.netty.handler.codec.mqtt.MqttMessageBuilders;
 import io.netty.handler.codec.mqtt.MqttMessageType;
+import io.netty.handler.codec.mqtt.MqttPubAckMessage;
 import io.netty.handler.codec.mqtt.MqttPublishMessage;
 import io.netty.handler.codec.mqtt.MqttQoS;
 import io.netty.handler.codec.mqtt.MqttSubscribeMessage;
@@ -126,12 +127,21 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
                     .packetId(((MqttUnsubscribeMessage) msg).variableHeader().messageId())
                     .build()
             );
+            case PUBACK -> handlePubAck(ctx, (MqttPubAckMessage) msg);
             case PINGREQ -> writeIfWritable(ctx, new MqttMessage(
                 new MqttFixedHeader(MqttMessageType.PINGRESP, false, MqttQoS.AT_MOST_ONCE, false, 0)
             ));
             case DISCONNECT -> closeWith(ctx, DisconnectReason.NORMAL_DISCONNECT);
             // 第二个 CONNECT、QoS 2 流程等首版未实现的报文一律断开，不静默降级
             default -> closeWith(ctx, DisconnectReason.PROTOCOL_ERROR);
+        }
+    }
+
+    /** 终端对下行 QoS 1 的确认；迟到与否由会话按在途截止时间判断。 */
+    private void handlePubAck(ChannelHandlerContext ctx, MqttPubAckMessage msg) {
+        ActorRef<SessionActor.Command> actor = sink.actorOrNull();
+        if (actor != null && session != null) {
+            actor.tell(new SessionActor.DownlinkPubAck(msg.variableHeader().messageId()));
         }
     }
 
@@ -254,13 +264,14 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
                     IdGenerator.toBytes(parseUuid(registration.previousConnectionId()))))
                 .setEpoch(registration.previousEpoch())
                 .build();
-            services.nodeClient().forceDisconnect(previousNode, sessionKey.scope(), sessionKey.clientId(),
-                    previousOwner, "SUPERSEDED")
-                .whenComplete((disconnected, failure) -> {
-                    if (failure != null) {
-                        log.warn("Cross-node ForceDisconnect to {} failed: {}", previousNode, failure.toString());
-                    }
-                });
+            java.util.concurrent.CompletableFuture.runAsync(() ->
+                services.nodeClient().forceDisconnect(previousNode, sessionKey.scope(), sessionKey.clientId(),
+                        previousOwner, "SUPERSEDED")
+                    .whenComplete((disconnected, failure) -> {
+                        if (failure != null) {
+                            log.warn("Cross-node ForceDisconnect to {} failed: {}", previousNode, failure.toString());
+                        }
+                    }));
         }
 
         // CONNACK 与 CONNECT 后暂存报文的派发推迟到 SessionActor.opened()，避免 Actor 未就绪时丢失首批 PUBLISH

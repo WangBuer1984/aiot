@@ -53,7 +53,7 @@ class SessionActorDownlinkTest {
         int packetId = sent.packetId();
         assertTrue(packetId >= 1 && packetId <= 65535);
 
-        actor.tell(new SessionActor.DownlinkPubAck(packetId, false));
+        actor.tell(new SessionActor.DownlinkPubAck(packetId));
         DeliveryResult result = results.take();
         assertEquals("d-1", result.getDeliveryId());
         assertEquals(DeliveryOutcome.PUBACKED, result.getOutcome());
@@ -79,7 +79,7 @@ class SessionActorDownlinkTest {
         DownlinkSink.Sent sent = sink.sent.poll(3, TimeUnit.SECONDS);
         assertNotNull(sent);
         Thread.sleep(120);
-        actor.tell(new SessionActor.DownlinkPubAck(sent.packetId(), true));
+        actor.tell(new SessionActor.DownlinkPubAck(sent.packetId()));
         DeliveryResult result = results.take();
         assertEquals(DeliveryOutcome.PUBACKED, result.getOutcome());
         assertTrue(result.getLate());

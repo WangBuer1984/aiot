@@ -35,7 +35,7 @@ public final class DownlinkDispatcher {
         this.cache = cache;
     }
 
-    public DeliverDownlinkResponse deliver(DeliverDownlinkRequest request) {
+    public synchronized DeliverDownlinkResponse deliver(DeliverDownlinkRequest request) {
         String deliveryId = request.getDeliveryId();
         Optional<DeliveryResultCache.Cached> cached = cache.get(deliveryId);
         if (cached.isPresent()) {

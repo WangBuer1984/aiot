@@ -44,7 +44,7 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
         long deadlineNanos
     ) implements Command {}
 
-    public record DownlinkPubAck(int packetId, boolean late) implements Command {}
+    public record DownlinkPubAck(int packetId) implements Command {}
 
     public record DownlinkWriteFailed(int packetId, String reason) implements Command {}
 
@@ -238,7 +238,8 @@ public final class SessionActor extends AbstractBehavior<SessionActor.Command> {
         PendingDownlink pending = downlinks.remove(msg.packetId());
         if (pending == null) return this;
         downlinkTracker.release(msg.packetId());
-        publishResult(pending.deliveryId(), pending.messageId(), pending.qos(), DeliveryOutcome.PUBACKED, msg.late(), "");
+        boolean late = System.nanoTime() > pending.deadlineNanos();
+        publishResult(pending.deliveryId(), pending.messageId(), pending.qos(), DeliveryOutcome.PUBACKED, late, "");
         return this;
     }
 

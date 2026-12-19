@@ -40,6 +40,22 @@ class DownlinkDispatcherTest {
     }
 
     @Test
+    void concurrentDuplicateDeliveryIsSentOnlyOnce() throws Exception {
+        DownlinkDispatcher dispatcher = new DownlinkDispatcher(self, sink, new DeliveryResultCache(8));
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var futures = java.util.stream.IntStream.range(0, 2)
+                .mapToObj(i -> pool.submit(() -> dispatcher.deliver(request("d-race", "boot-1", 17L))))
+                .toList();
+            assertEquals(DeliverStatus.ACCEPTED, futures.get(0).get().getStatus());
+            assertEquals(DeliverStatus.ACCEPTED, futures.get(1).get().getStatus());
+            assertEquals(1, sink.delivered.size());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
     void unknownDeliveryIsUnknown() {
         DownlinkDispatcher dispatcher = new DownlinkDispatcher(self, sink, new DeliveryResultCache(8));
         assertEquals(DeliverStatus.UNKNOWN, dispatcher.query("missing").getStatus());

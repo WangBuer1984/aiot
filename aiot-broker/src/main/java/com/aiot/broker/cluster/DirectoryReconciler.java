@@ -7,7 +7,7 @@ import com.aiot.broker.session.SessionContext;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 
 /**
  * Redis 故障切换后的目录核对：只读目录、比对本地会话归属，不覆盖目录。
@@ -15,10 +15,12 @@ import java.util.function.Consumer;
  */
 public final class DirectoryReconciler {
 
-    private final SessionDirectory directory;
-    private final Consumer<SessionContext> disconnect;
+    public enum Outcome { MATCH, MISMATCH, MISSING }
 
-    public DirectoryReconciler(SessionDirectory directory, Consumer<SessionContext> disconnect) {
+    private final SessionDirectory directory;
+    private final BiConsumer<SessionContext, Outcome> disconnect;
+
+    public DirectoryReconciler(SessionDirectory directory, BiConsumer<SessionContext, Outcome> disconnect) {
         this.directory = directory;
         this.disconnect = disconnect;
     }
@@ -27,11 +29,16 @@ public final class DirectoryReconciler {
         if (sessions.isEmpty()) return CompletableFuture.completedFuture(null);
         var stages = sessions.stream()
             .map(session -> directory.lookup(session.sessionKey()).thenAccept(owner -> {
-                boolean matches = owner.isPresent()
-                    && owner.get().connectionId().equals(session.connectionId())
-                    && owner.get().epoch() == session.epoch();
-                if (!matches) {
-                    disconnect.accept(session);
+                Outcome outcome;
+                if (owner.isEmpty()) {
+                    outcome = Outcome.MISSING;
+                } else {
+                    boolean matches = owner.get().connectionId().equals(session.connectionId())
+                        && owner.get().epoch() == session.epoch();
+                    outcome = matches ? Outcome.MATCH : Outcome.MISMATCH;
+                }
+                if (outcome != Outcome.MATCH) {
+                    disconnect.accept(session, outcome);
                 }
             }))
             .map(CompletionStage::toCompletableFuture)

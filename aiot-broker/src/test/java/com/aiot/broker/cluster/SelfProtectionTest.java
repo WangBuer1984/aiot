@@ -44,6 +44,7 @@ class SelfProtectionTest {
         assertTrue(protection.isReady());
         protection.recordKafkaInFlight(2048);
         assertFalse(protection.isReady());
+        assertFalse(protection.tryConnect(), "kafka overload must reject CONNECT");
     }
 
     private static final class MutableClock extends Clock {

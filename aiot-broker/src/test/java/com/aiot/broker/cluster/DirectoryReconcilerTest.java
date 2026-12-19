@@ -33,8 +33,9 @@ class DirectoryReconcilerTest {
             }
         };
         var disconnected = new java.util.concurrent.atomic.AtomicInteger();
-        DirectoryReconciler reconciler = new DirectoryReconciler(directory, session -> {
+        DirectoryReconciler reconciler = new DirectoryReconciler(directory, (session, outcome) -> {
             assertEquals("tbox-01", session.endpointId());
+            assertEquals(DirectoryReconciler.Outcome.MISMATCH, outcome);
             disconnected.incrementAndGet();
         });
 
@@ -60,7 +61,7 @@ class DirectoryReconcilerTest {
             }
         };
         var disconnected = new java.util.concurrent.atomic.AtomicInteger();
-        new DirectoryReconciler(directory, session -> disconnected.incrementAndGet())
+        new DirectoryReconciler(directory, (session, outcome) -> disconnected.incrementAndGet())
             .reconcile(List.of(local)).toCompletableFuture().get(3, TimeUnit.SECONDS);
         assertEquals(0, disconnected.get());
     }

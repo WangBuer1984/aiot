@@ -44,7 +44,8 @@ public final class SelfProtection {
             windowStartMs = now;
             connectsInWindow = 0;
         }
-        if (connections.get() >= maxConnections || connectsInWindow >= maxConnectRatePerSecond) {
+        if (connections.get() >= maxConnections || connectsInWindow >= maxConnectRatePerSecond
+            || offHeapBytes >= maxOffHeapBytes || kafkaInFlight >= maxKafkaInFlight) {
             return false;
         }
         connectsInWindow++;
@@ -57,9 +58,10 @@ public final class SelfProtection {
     }
 
     public boolean isReady() {
-        return connections.get() <= maxConnections
-            && offHeapBytes <= maxOffHeapBytes
-            && kafkaInFlight <= maxKafkaInFlight;
+        return connections.get() < maxConnections
+            && connectsInWindow < maxConnectRatePerSecond
+            && offHeapBytes < maxOffHeapBytes
+            && kafkaInFlight < maxKafkaInFlight;
     }
 
     public void recordKafkaInFlight(int inFlight) {
