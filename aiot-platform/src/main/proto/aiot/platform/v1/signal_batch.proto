@@ -1,0 +1,23 @@
+// aiot-platform/src/main/proto/aiot/platform/v1/signal_batch.proto
+syntax = "proto3";
+
+package aiot.platform.v1;
+
+option java_package = "com.aiot.platform.v1";
+option java_multiple_files = false;
+option java_outer_classname = "SignalBatchProto";
+
+message SignalBatch {
+  string scope = 1;
+  string endpoint_id = 2;
+  string product_id = 3;
+  string product_revision = 4;
+  int64 device_time_ms = 5;
+  repeated Signal signals = 6;
+}
+
+message Signal {
+  string name = 1;
+  double value = 2;
+  bool valid = 3;
+}

@@ -1,0 +1,28 @@
+spring:
+  application:
+    name: aiot-platform
+  datasource:
+    url: ${AIOT_DB_URL:jdbc:postgresql://127.0.0.1:5432/aiot}
+    username: ${AIOT_DB_USER:aiot}
+    password: ${AIOT_DB_PASSWORD:aiot}
+  flyway:
+    enabled: true
+
+mybatis-plus:
+  mapper-locations: classpath:mapper/*.xml
+  configuration:
+    map-underscore-to-camel-case: true
+
+management:
+  server:
+    port: 9093
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+aiot:
+  platform:
+    kafka-bootstrap-servers: ${AIOT_KAFKA_BOOTSTRAP:127.0.0.1:9092}
+    consumer-group: ${AIOT_PLATFORM_GROUP:aiot-platform}
+    redis-uri: ${AIOT_REDIS_URI:redis://127.0.0.1:6379}

@@ -1,0 +1,47 @@
+// aiot-contract/src/main/proto/aiot/contract/v1/session_event.proto
+syntax = "proto3";
+
+package aiot.contract.v1;
+
+option java_package = "com.aiot.contract.v1";
+option java_multiple_files = true;
+
+// Broker 在建连成功与连接关闭时各写一条，Kafka 记录头 kind=session。
+// 字段号一经发布不得复用或改变类型。
+message SessionEvent {
+  bytes event_id = 1;            // UUIDv7，16 字节
+  SessionEventType type = 2;
+  string scope = 3;
+  reserved 4;  // 旧草案移除的字段，禁止复用
+  string endpoint_id = 5;
+  int64 epoch = 6;               // 连接代次，平台按 (endpoint_id, epoch) 合并上线与下线
+  string node_id = 7;
+  string boot_id = 8;
+  int64 occurred_at_ms = 9;      // UTC 毫秒
+  string remote_address = 10;    // 仅 ONLINE 携带
+  int32 keep_alive_seconds = 11; // 仅 ONLINE 携带
+  DisconnectReason reason = 12;  // 仅 OFFLINE 携带
+  bytes connection_id = 14;     // UUIDv7 的 16 字节，唯一标识本次连接
+  bool estimated = 13;           // 节点失效后由平台补发的下线事件为 true
+}
+
+enum SessionEventType {
+  SESSION_EVENT_TYPE_UNSPECIFIED = 0;
+  ONLINE = 1;
+  OFFLINE = 2;
+}
+
+enum DisconnectReason {
+  DISCONNECT_REASON_UNSPECIFIED = 0;
+  NORMAL_DISCONNECT = 1;  // 终端发送 DISCONNECT
+  KEEPALIVE_TIMEOUT = 2;  // 读空闲超过 1.5 倍 Keep Alive
+  SUPERSEDED = 3;         // 被同一终端的新连接抢占
+  FORCED = 4;             // 平台强制断连
+  DRAINING = 5;           // 发布排空
+  PROTOCOL_ERROR = 6;     // 违反首版协议子集
+  NOT_AUTHORIZED = 7;     // 发布到未授权 Topic
+  PERSIST_FAILED = 8;     // Kafka 首写失败或结果未知
+  CONNECTION_LOST = 9;    // 对端断开或网络异常
+  BROKER_SHUTDOWN = 10;   // Broker 进程退出
+  NODE_FAILED = 11;       // 节点心跳过期，由平台补发
+}
